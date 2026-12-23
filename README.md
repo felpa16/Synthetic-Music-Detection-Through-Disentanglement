@@ -32,6 +32,25 @@ the early runs, bugs and design decisions.
 
 ---
 
+## Status
+
+Implemented: stages 1–5 below, the full model stack, all five
+representation-learning objectives, the flow-based detection head, and phase-2
+feature caching.
+
+Being evaluated: detection on the MoM (Melody or Machine) benchmark of generated
+music (Udio, Riffusion, DiffRhythm and YuE), against two references:
+
+* a flow on MERT features with no disentanglement, to test whether separating
+  content from style actually helps;
+* supervised probes, used only as a diagnostic of how much signal the features
+  carry. They are the only part of the project trained on generated music.
+
+Open: validate and test still share some works and videos (see the dataset
+section).
+
+---
+
 ## Pipeline
 
 ```
@@ -492,22 +511,3 @@ The short version: request the GPU quota increase first (new accounts start at
 **0** vCPUs for G instances), keep everything in one region, download the
 dataset off-AWS, and put audio on the instance's local NVMe rather than reading
 it over the network — the dataloader does random ffmpeg seeks.
-
----
-
-## Status
-
-Implemented: stages 1–5 above, the full model stack, all five
-representation-learning objectives, the flow-based detection head, and phase-2
-feature caching.
-
-Being evaluated: detection on the MoM (Melody or Machine) benchmark of generated
-music (Udio, Riffusion, DiffRhythm and YuE), against two references:
-
-* a flow on MERT features with no disentanglement, to test whether separating
-  content from style actually helps;
-* supervised probes, used only as a diagnostic of how much signal the features
-  carry. They are the only part of the project trained on generated music.
-
-Open: validate and test still share some works and videos (see the dataset
-section).
