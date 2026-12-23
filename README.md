@@ -3,6 +3,10 @@
 A research prototype that detects AI-generated music **without ever training on
 AI-generated music**.
 
+> 🚧 **Work in progress.** This is an ongoing thesis at Universidad de
+> San Andrés. The code and experiments are still changing, and there is no final
+> report yet.
+
 Conventional detectors learn to recognize the generators they were shown, and
 tend to fail on the next one. This project instead learns the distribution of
 *human* music in a disentangled latent space, and flags anything that falls
@@ -23,8 +27,8 @@ Supervision for the disentanglement comes from **cover songs**: two covers of
 one composition share content but differ in style. That is why the dataset is
 SHS100K, and why so much of this repository is alignment machinery.
 
-The design rationale, hyperparameter choices and open research questions live in
-[`CLAUDE.md`](CLAUDE.md). This file is about operating the code.
+This file is about operating the code. [`timeline.md`](timeline.md) is a journal of
+the early runs, bugs and design decisions.
 
 ---
 
@@ -88,14 +92,6 @@ git clone https://github.com/yt-dlp/yt-dlp               yt-dlp
 
 `scripts/download_shs100k.py` imports the vendored `yt-dlp` directly, so it is
 never out of sync with what you tested.
-
-> **Current environment note.** As of 2026-08-18 the active interpreter
-> (`/opt/anaconda3`, Python 3.12.2) has `torch` 2.12.1, `numpy` 2.4.5 and
-> `transformers` 4.53.2, but is **missing `librosa`, `zuko` and `tensorboard`**,
-> and its `numba` 0.60 raises `ImportError: Numba needs NumPy 2.0 or less. Got
-> NumPy 2.4.` at import. Stages 2, 4 and 5 will not run until this is fixed —
-> `pip install -r requirements.txt` installs what is missing and upgrades numba
-> past the NumPy ceiling.
 
 ---
 
@@ -332,7 +328,7 @@ python scripts/train.py --train-split train --val-split val
 
 Each step draws `--batch-pairs` aligned cover pairs plus `--batch-tracks` plain
 windows, runs frozen MERT-v1-330M on the fly, and optimizes all five objectives
-from `CLAUDE.md`: plain reconstruction, MIL-NCE content contrastive, cover-swap
+of the method: plain reconstruction, MIL-NCE content contrastive, cover-swap
 reconstruction, latent cycle-consistency, content–style decorrelation.
 
 Checkpoints go to `checkpoints/last.pt` (every `--checkpoint-every` steps, and
@@ -349,8 +345,8 @@ layer weights [content] cosine to previous epoch: 0.999871
 ```
 
 When that sits at ≈1.0 for two or three consecutive epochs the weights have
-converged. Re-run with `--freeze-layer-weights` (or move to Phase-2 caching, not
-yet implemented). Do **not** train Phase 1 to convergence of the *losses* — that
+converged. Re-run with `--freeze-layer-weights`, or move to Phase-2 caching
+(`extract_mert_features.py`). Do **not** train Phase 1 to convergence of the *losses* — that
 is not what it is for.
 
 Throughput knobs: `--mert-micro-batch` controls how many windows go through MERT
@@ -429,8 +425,9 @@ if window centers are mapped through the warping path incorrectly.
 ## Layout
 
 ```
-CLAUDE.md                design rationale and research decisions
 README.md                this file
+timeline.md              journal of runs, bugs and decisions
+docs/                    runbooks
 requirements.txt         Python dependencies, with the version traps documented
 shs-100k/                dataset metadata checkout (CSVs)
 yt-dlp/                  vendored downloader
@@ -444,6 +441,11 @@ scripts/
   build_manifest.py      [3] tracks.jsonl / pairs.jsonl
   train.py               [4] representation learning
   train_flow.py          [5] detection flows
+  extract_mert_features.py  phase-2 feature caching
+  fetch_mom.py           downloads the MoM benchmark of generated music
+  evaluate_mom.py        scores human vs. generated music
+  train_mert_flow.py     baseline without disentanglement
+  train_mert_probe.py    supervised diagnostic probes
   validate_alignment.py  alignment threshold selection
   check_audio.py         pre-upload validation of downloaded audio
   smoke_test_*.py        fast correctness checks
@@ -464,7 +466,7 @@ src/
     model.py             DisentanglementModel, Standardizer
     flow.py              conditional NSF, marginal flow, pooler, whitener, scoring
 
-data/                    all generated artifacts  (see Version control below)
+data/                    all generated artifacts, mostly not tracked in git
   audio/{split}/         {work}_{performance}.{ext}
   chroma/{split}/        {key}.npz
   alignments/{split}/    {work}_{verA}_{verB}.npz
@@ -476,32 +478,6 @@ runs/                    TensorBoard logs
 
 Windows are never materialized to disk: `src/data/windows.py` seeks into the
 source file with ffmpeg and decodes exactly one window per `__getitem__`.
-
-## Version control
-
-`.gitignore` currently contains only `CLAUDE.md`, and **`data/` is tracked** —
-170 files under it are in the index and `.git` is already 155 MB. That is
-survivable at val-subset scale and catastrophic once a 320 GB download lands, so
-before running stage 1 on the real splits:
-
-```bash
-cat >> .gitignore <<'IGNORE'
-data/
-checkpoints/
-runs/
-__pycache__/
-*.pyc
-.DS_Store
-shs-100k/
-IGNORE
-
-git rm -r --cached data                 # stop tracking, keep the files on disk
-```
-
-`shs-100k/` and `yt-dlp/` are separate clones with their own `.git`; ignore them
-here, or register them as submodules if you want the versions pinned.
-
----
 
 ## Running on AWS
 
@@ -521,18 +497,17 @@ it over the network — the dataloader does random ffmpeg seeks.
 
 ## Status
 
-Implemented and smoke-tested: stages 1–5 above, the full model stack, all five
-representation-learning objectives, and the flow-based detection head.
+Implemented: stages 1–5 above, the full model stack, all five
+representation-learning objectives, the flow-based detection head, and phase-2
+feature caching.
 
-Not yet implemented:
+Being evaluated: detection on the MoM (Melody or Machine) benchmark of generated
+music (Udio, Riffusion, DiffRhythm and YuE), against two references:
 
-* **Phase-2 feature caching.** `train.py` runs MERT online every step. The
-  two-phase plan in `CLAUDE.md` — freeze the layer weights, then cache the two
-  weighted-average sequences per track and retrain from those — has no script.
-* **Evaluation on generated music.** The MoM (Melody or Machine) benchmark is
-  not wired up, so no end-to-end detection numbers exist yet. This also needs
-  the shared normalization pipeline described in `CLAUDE.md` (resample to
-  24 kHz mono, loudness-normalize, consider matching codecs) so the detector
-  cannot shortcut on YouTube compression artifacts instead of the
-  style-given-content signal.
-* **Val/test overlap resolution** — see the dataset section.
+* a flow on MERT features with no disentanglement, to test whether separating
+  content from style actually helps;
+* supervised probes, used only as a diagnostic of how much signal the features
+  carry. They are the only part of the project trained on generated music.
+
+Open: validate and test still share some works and videos (see the dataset
+section).
