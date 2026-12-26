@@ -6,6 +6,14 @@ MERT on the fly, and optimizes the CLAUDE.md objectives: plain reconstruction
 (2a), content contrastive / MIL-NCE (1), cover-swap reconstruction (2b),
 latent cycle-consistency (2c), and content-style decorrelation (3).
 
+--style-pairs adds one same-album pair per cover pair, with a contrastive loss
+on the style tokens and a style-swap reconstruction (experiments.md, 26-28). It
+needs scripts/build_style_manifest.py to have run on the training manifest.
+Validation then also reports the 2x2 of tasks and branches: covers
+(content_work_map, style_work_map) and performers (style_performer_map,
+content_performer_map). The first of each pair should be high, the second low.
+val/both_map is the geometric mean of the two that should be high.
+
 Layer-mix weights are logged every epoch together with their cosine
 similarity to the previous epoch — the phase-1 freeze criterion. Once they
 stabilize, rerun with --freeze-layer-weights (or move to phase-2 caching).
@@ -60,9 +68,13 @@ from shs100k_meta import DEFAULT_DATA_ROOT  # noqa: E402
 from src.config import TrainConfig, load_config  # noqa: E402
 from src.data import (  # noqa: E402
     AlignedPairDataset,
+    CoverStyleDataset,
+    StyleEvalDataset,
     TrackWindowDataset,
     WindowConfig,
     read_pairs,
+    read_performers,
+    read_style_pairs,
     read_tracks,
 )
 from src.losses import (  # noqa: E402
@@ -73,6 +85,7 @@ from src.losses import (  # noqa: E402
 from src.metrics import content_retrieval  # noqa: E402
 from src.models import DisentanglementModel, MertExtractor  # noqa: E402
 from src.training import (  # noqa: E402
+    StyleBlock,
     compute_losses,
     extract_mixes,
     LayerMixConvergence,
@@ -119,12 +132,23 @@ def build_train_loaders(
         pairs = pairs[:: max(len(pairs) // want, 1)][:want]
         overfit_tracks = tracks[:: max(len(tracks) // max(
             config.overfit_batches * config.data.batch_tracks, 1), 1)]
-    pair_dataset = AlignedPairDataset(
-        pairs,
-        tracks,
-        data_root,
-        make_window_config(config, config.data.n_candidates, augment=True),
-    )
+    window_config = make_window_config(config, config.data.n_candidates, augment=True)
+    if config.data.style_pairs:
+        pair_dataset = CoverStyleDataset(
+            pairs,
+            tracks,
+            data_root,
+            window_config,
+            read_style_pairs(data_root, split, held_out=False),
+            read_performers(data_root, split),
+        )
+        print(
+            f"style pairs: {len(pair_dataset.by_performer)} performers; "
+            f"{pair_dataset.n_linked}/{len(pair_dataset)} cover pairs share a "
+            f"recording with one"
+        )
+    else:
+        pair_dataset = AlignedPairDataset(pairs, tracks, data_root, window_config)
     if len(pair_dataset) == 0:
         raise SystemExit(f"no usable aligned pairs in split {split!r}")
     overfit = bool(config.overfit_batches)
@@ -175,6 +199,21 @@ def build_val_loader(config: TrainConfig, data_root: Path) -> DataLoader | None:
     )
 
 
+def build_style_val_loader(
+    config: TrainConfig, data_root: Path, split: str
+) -> DataLoader:
+    """Held-out same-album pairs of a manifest, for the performer retrieval."""
+    dataset = StyleEvalDataset(
+        read_style_pairs(data_root, split, held_out=True),
+        read_tracks(data_root, split),
+        data_root,
+        make_window_config(config, 1),
+    )
+    if len(dataset) < 2:
+        raise SystemExit(f"too few held-out style pairs in split {split!r}")
+    return DataLoader(dataset, batch_size=4, num_workers=config.data.num_workers)
+
+
 def repeat_forever(loader: DataLoader):
     while True:
         yield from loader
@@ -183,21 +222,26 @@ def repeat_forever(loader: DataLoader):
 def assemble_waves(
     pair_batch: dict, track_batch: dict | None, device: torch.device
 ) -> tuple[torch.Tensor, int, int]:
-    """Concatenate [A-windows, flattened B-candidates, track windows]."""
+    """Concatenate [A, flattened B-candidates, (S, T,) track windows]."""
     wave_a = pair_batch["wave_a"]
     waves_b = pair_batch["waves_b"]
     p, k, length = waves_b.shape
     parts = [wave_a, waves_b.reshape(p * k, length)]
+    if "wave_s" in pair_batch:
+        parts += [pair_batch["wave_s"], pair_batch["wave_t"]]
     if track_batch is not None:
         parts.append(track_batch["wave"])
     return torch.cat(parts).to(device), p, k
 
 
+def work_ids_of(keys: list[str], device: torch.device) -> torch.Tensor:
+    """Work id of each track key."""
+    return torch.tensor([int(key.split("_")[0]) for key in keys], device=device)
+
+
 def pair_song_ids(pair_batch: dict, device: torch.device) -> torch.Tensor:
     """(P,) work id of each aligned pair in a batch, read off its track key."""
-    return torch.tensor(
-        [int(key.split("_")[0]) for key in pair_batch["key_a"]], device=device
-    )
+    return work_ids_of(pair_batch["key_a"], device)
 
 
 @torch.no_grad()
@@ -222,6 +266,7 @@ def validate(
     sums: dict[str, float] = defaultdict(float)
     n_batches = 0
     a_vectors, b_vectors = [], []
+    a_styles, b_styles = [], []
     keys_a: list[str] = []
     keys_b: list[str] = []
     for batch in loader:
@@ -252,6 +297,8 @@ def validate(
         n_batches += 1
         a_vectors.append(pool_tokens(content[:p]).float().cpu())
         b_vectors.append(pool_tokens(content[p : p + p * k : k]).float().cpu())
+        a_styles.append(pool_tokens(style[:p]).float().cpu())
+        b_styles.append(pool_tokens(style[p : p + p * k : k]).float().cpu())
         keys_a += list(batch["key_a"])
         keys_b += list(batch["key_b"])
     random.setstate(rng_state)
@@ -264,19 +311,73 @@ def validate(
         # cover of its own composition?
         track_index = {key: i for i, key in enumerate(sorted(set(keys_a) | set(keys_b)))}
         works = torch.tensor([int(key.split("_")[0]) for key in keys_a])
-        queries = content_retrieval(
-            torch.cat(a_vectors),
-            torch.cat(b_vectors),
+        groups = (
             works,
             torch.tensor([track_index[key] for key in keys_a]),
             torch.tensor([track_index[key] for key in keys_b]),
         )
+        queries = content_retrieval(torch.cat(a_vectors), torch.cat(b_vectors), *groups)
+        # the same task from the *style* tokens: how much content leaked there
+        leaked = content_retrieval(torch.cat(a_styles), torch.cat(b_styles), *groups)
+        metrics[f"{prefix}/style_work_map"] = float(leaked["work_ap"].mean())
         metrics[f"{prefix}/content_recall@1"] = float(queries["pair_hit"].mean())
         metrics[f"{prefix}/content_work_recall@1"] = float(queries["work_hit"].mean())
         metrics[f"{prefix}/content_work_map"] = float(queries["work_ap"].mean())
         queries["work"] = works
     if return_queries:
         return metrics, queries
+    return metrics
+
+
+@torch.no_grad()
+def validate_style(
+    mert: MertExtractor,
+    model: DisentanglementModel,
+    config: TrainConfig,
+    loader: DataLoader,
+    device: torch.device,
+    prefix: str = "val",
+) -> dict[str, float]:
+    """Performer retrieval over held-out same-album pairs, from both branches.
+
+    Query i is a window of one song; its album-mate must rank first among the
+    mates of all performers. style_performer_map should be high;
+    content_performer_map measures the style left in the content tokens. With
+    one pair per performer a random ranking scores H_N / N, reported as
+    performer_map_chance.
+    """
+    model.eval()
+    vectors: dict[str, list[torch.Tensor]] = defaultdict(list)
+    performers: list[int] = []
+    for batch in loader:
+        n = batch["wave_s"].shape[0]
+        waves = torch.cat([batch["wave_s"], batch["wave_t"]]).to(device)
+        content_mix, style_mix = extract_mixes(
+            mert, model, waves, config.mert.micro_batch
+        )
+        content, style = model.encode_mixes(content_mix, style_mix)
+        for name, tokens in (("content", content), ("style", style)):
+            pooled = pool_tokens(tokens).float().cpu()
+            vectors[f"{name}_s"].append(pooled[:n])
+            vectors[f"{name}_t"].append(pooled[n:])
+        performers += batch["performer"].tolist()
+    model.train()
+
+    total = len(performers)
+    groups = torch.tensor(performers)
+    distinct = torch.arange(total)  # every window is its own recording
+    metrics = {
+        f"{prefix}/performer_map_chance": sum(1 / i for i in range(1, total + 1)) / total
+    }
+    for name in ("style", "content"):
+        result = content_retrieval(
+            torch.cat(vectors[f"{name}_s"]),
+            torch.cat(vectors[f"{name}_t"]),
+            groups,
+            distinct,
+            distinct + total,
+        )
+        metrics[f"{prefix}/{name}_performer_map"] = float(result["work_ap"].mean())
     return metrics
 
 
@@ -346,6 +447,10 @@ def run_info_dict(
         "negative_queue": config.loss.negative_queue,
         "queue_momentum": config.loss.queue_momentum,
         "augment": config.data.augment.enabled,
+        "style_pairs": config.data.style_pairs,
+        "style_weight": config.loss.style_weight,
+        "style_swap_weight": config.loss.style_swap_weight,
+        "decorrelation_weight": config.loss.decorrelation_weight,
         "layer_weights": config.layer_weights,
         "freeze_layer_weights": config.freeze_layer_weights,
         "seed": config.seed,
@@ -450,6 +555,15 @@ def parse_args() -> argparse.Namespace:
         "other; 1.0 freezes them at initialization",
     )
     parser.add_argument(
+        "--style-pairs",
+        action="store_true",
+        help="add one same-album pair (2 windows) per cover pair, with the style "
+        "contrastive and style-swap losses; needs scripts/build_style_manifest.py",
+    )
+    parser.add_argument("--style-weight", type=float)
+    parser.add_argument("--style-swap-weight", type=float)
+    parser.add_argument("--decorrelation-weight", type=float)
+    parser.add_argument(
         "--overfit-batches",
         type=int,
         help="train on this many fixed batches, replayed every epoch, with "
@@ -532,6 +646,11 @@ def apply_overrides(config: TrainConfig, args: argparse.Namespace) -> None:
         (args.negative_queue, lambda v: setattr(config.loss, "negative_queue", v)),
         (args.queue_momentum, lambda v: setattr(config.loss, "queue_momentum", v)),
         (args.augment or None, lambda v: setattr(config.data.augment, "enabled", v)),
+        (args.style_pairs or None, lambda v: setattr(data, "style_pairs", v)),
+        (args.style_weight, lambda v: setattr(config.loss, "style_weight", v)),
+        (args.style_swap_weight, lambda v: setattr(config.loss, "style_swap_weight", v)),
+        (args.decorrelation_weight,
+         lambda v: setattr(config.loss, "decorrelation_weight", v)),
         (args.select_metric, lambda v: setattr(direct, "select_metric", v)),
     ]
     for value, setter in mapping:
@@ -594,6 +713,11 @@ def main() -> None:
             "is a term the model cannot fit even with the data memorized."
         )
     val_loader = None if config.overfit_batches else build_val_loader(config, data_root)
+    style_val_loader = (
+        build_style_val_loader(config, data_root, config.data.train_split)
+        if val_loader is not None and config.data.style_pairs
+        else None
+    )
     steps_per_epoch = len(pair_loader)
     total_steps = config.max_steps or config.epochs * steps_per_epoch
     # --max-steps is a budget, not just a cap: a small training subset takes
@@ -696,6 +820,13 @@ def main() -> None:
         """Validate, log train-vs-val, and keep best.pt on the select metric."""
         nonlocal best, interval_steps, last_val_step
         metrics = validate(mert, model, config, val_loader, device)
+        if style_val_loader is not None:
+            metrics |= validate_style(mert, model, config, style_val_loader, device)
+            if "val/content_work_map" in metrics:
+                # geometric mean: one good branch cannot hide a dead one
+                metrics["val/both_map"] = math.sqrt(
+                    metrics["val/content_work_map"] * metrics["val/style_performer_map"]
+                )
         record = {
             "step": global_step,
             "epoch": epoch,
@@ -757,6 +888,16 @@ def main() -> None:
             f" momentum encoder (m={config.loss.queue_momentum})"
         )
 
+    style_queue, style_momentum = None, None
+    if config.data.style_pairs and config.loss.negative_queue > 0:
+        style_queue = ContentQueue(
+            config.loss.negative_queue, config.bottleneck.token_dim
+        ).to(device)
+        style_momentum = MomentumContentEncoder(
+            model, config.loss.queue_momentum, branch="style"
+        ).to(device)
+        print("style contrastive: its own queue and momentum encoder, same settings")
+
     track_iter = repeat_forever(track_loader) if track_loader is not None else None
     model.train()
     done = False
@@ -794,8 +935,32 @@ def main() -> None:
                     style_target if recon_index is None else style_target[recon_index]
                 )
                 content, style = model.encode_mixes(content_mix, style_mix)
-                keys = None
-                if momentum_encoder is not None and p > 0:
+                keys, style_block = None, None
+                if "wave_s" in pair_batch:
+                    n = pair_batch["wave_s"].shape[0]
+                    # B windows and album-mates T: everything a loss compares
+                    # an anchor with, encoded by the momentum encoders
+                    b_and_t = torch.cat([
+                        torch.arange(p, p + p * k, device=device),
+                        torch.arange(p + p * k + n, p + p * k + 2 * n, device=device),
+                    ])
+                    style_block = StyleBlock(
+                        n=n,
+                        performers=pair_batch["performer_s"].to(device),
+                        cover_performers=pair_batch["performer_b"]
+                        .to(device)
+                        .repeat_interleave(k),
+                        works=work_ids_of(pair_batch["key_t"], device),
+                    )
+                    if momentum_encoder is not None:
+                        both = momentum_encoder(content_mix[b_and_t])
+                        keys, style_block.content_keys = both[: p * k], both[p * k :]
+                    if style_momentum is not None:
+                        both = style_momentum(style_mix[b_and_t])
+                        style_block.cover_style_keys = both[: p * k]
+                        style_block.style_keys = both[p * k :]
+                        style_block.queue = style_queue.negatives()
+                elif momentum_encoder is not None and p > 0:
                     keys = momentum_encoder(content_mix[p : p + p * k])
                 total, losses = compute_losses(
                     model,
@@ -810,11 +975,17 @@ def main() -> None:
                     queue.negatives() if queue is not None else None,
                     recon_index,
                     keys,
+                    style_block,
                 )
             if queue is not None and keys is not None:
                 # queue exactly what served as the positive, so the denominator
                 # and the numerator are drawn from one distribution
                 queue.push(keys, song_ids.repeat_interleave(k))
+            if style_queue is not None and style_block is not None:
+                style_queue.push(
+                    torch.cat([style_block.cover_style_keys, style_block.style_keys]),
+                    torch.cat([style_block.cover_performers, style_block.performers]),
+                )
 
             optimizer.zero_grad(set_to_none=True)
             total.backward()
@@ -825,6 +996,8 @@ def main() -> None:
             scheduler.step()
             if momentum_encoder is not None:
                 momentum_encoder.update(model)
+            if style_momentum is not None:
+                style_momentum.update(model)
             global_step += 1
             # detached tensors, not floats: float() would sync the GPU every step
             interval["total"] += total.detach()

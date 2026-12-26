@@ -8,6 +8,13 @@ same losses, same retrieval metrics, on another split:
   <split>/content_recall@1       nearest B window is the query's own pair
   <split>/content_work_recall@1  nearest B window is a cover of the same work
   <split>/content_work_map       mAP of ranking same-work B windows first
+  <split>/style_work_map         the same from the style tokens (content leakage)
+
+With --style-manifest M, also performer retrieval over the held-out same-album
+pairs of M (build_style_manifest.py), which completes the 2x2:
+
+  <split>/style_performer_map    should be high
+  <split>/content_performer_map  style left in the content tokens
 
 The retrieval metrics come with 95% bootstrap intervals that resample *works*.
 Works are the independent unit, and on a 50-work test set the interval is
@@ -41,7 +48,12 @@ from src.config import config_from_dict  # noqa: E402
 from src.metrics import bootstrap_over_works  # noqa: E402
 from src.models import DisentanglementModel, MertExtractor  # noqa: E402
 from src.training import pick_device  # noqa: E402
-from train import build_val_loader, validate  # noqa: E402
+from train import (  # noqa: E402
+    build_style_val_loader,
+    build_val_loader,
+    validate,
+    validate_style,
+)
 
 RETRIEVAL = {
     "pair_hit": "content_recall@1",
@@ -62,6 +74,8 @@ def main() -> None:
         "--max-batches", type=int, default=0, help="cap on batches; 0 = full split"
     )
     parser.add_argument("--bootstrap", type=int, default=1000)
+    parser.add_argument("--style-manifest",
+                        help="manifest holding style_val_pairs.jsonl")
     parser.add_argument("--out", type=Path, help="default: next to the checkpoint")
     args = parser.parse_args()
 
@@ -86,6 +100,11 @@ def main() -> None:
     metrics, queries = validate(
         mert, model, config, loader, device, prefix=args.split, return_queries=True
     )
+    if args.style_manifest:
+        style_loader = build_style_val_loader(config, args.data_root, args.style_manifest)
+        metrics |= validate_style(
+            mert, model, config, style_loader, device, prefix=args.split
+        )
     intervals = {
         f"{args.split}/{name}": bootstrap_over_works(
             queries[key], queries["work"], n=args.bootstrap
