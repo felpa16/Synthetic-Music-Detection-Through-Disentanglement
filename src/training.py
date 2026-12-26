@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import random
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -275,6 +276,38 @@ def pooled_targets(
     return pool_frames(content_mix, factor), pool_frames(style_mix, factor)
 
 
+@dataclass
+class StyleBlock:
+    """The style pairs of one batch, see CoverStyleDataset.
+
+    The vectors come from the momentum encoders when a queue is in use, for the
+    reason given in MomentumContentEncoder; None means "use the online ones".
+    """
+
+    n: int
+    performers: torch.Tensor  # (n,) performer of S, which is also T's
+    cover_performers: torch.Tensor  # (P*K,) performer of each B window
+    works: torch.Tensor  # (n,) work of T
+    content_keys: torch.Tensor | None = None  # (n, D) content of T
+    style_keys: torch.Tensor | None = None  # (n, D) style of T
+    cover_style_keys: torch.Tensor | None = None  # (P*K, D) style of B
+    queue: tuple[torch.Tensor, torch.Tensor] | None = None  # style, performer ids
+
+
+def add_negatives(
+    queue: tuple[torch.Tensor, torch.Tensor] | None,
+    vectors: torch.Tensor,
+    groups: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """This batch's extra negatives, joined to the queued ones for mil_nce."""
+    if queue is None:
+        return vectors, groups
+    return (
+        torch.cat([vectors, queue[0].to(vectors.dtype)]),
+        torch.cat([groups, queue[1].to(groups)]),
+    )
+
+
 def compute_losses(
     model: DisentanglementModel,
     loss_config: LossConfig,
@@ -288,6 +321,7 @@ def compute_losses(
     queue: tuple[torch.Tensor, torch.Tensor] | None = None,
     recon_index: torch.Tensor | None = None,
     keys: torch.Tensor | None = None,
+    style_block: StyleBlock | None = None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """All objectives for one batch.
 
@@ -314,9 +348,16 @@ def compute_losses(
     Batch layout along dim 0 (established by the train script):
         [0, P)              A-side windows of the P aligned pairs
         [P, P + P*K)        the K candidate B-side windows per pair, flattened
-        [P + P*K, B)        plain track windows (reconstruction only)
+        [P + P*K, +n)       S: the anchors of the n style pairs, if any
+        [.., +n)            T: their album-mates
+        [.., B)             plain track windows (reconstruction only)
+
+    With a style_block there are two contrastive losses, and each pair type
+    supplies the other's hard negatives: T joins the content negatives (A's
+    style, another content), B the style negatives (S's content, another style).
     """
     p, k = n_pairs, n_candidates
+    s_start = p + p * k
     batch, n_frames = content_target.shape[0], content_target.shape[1]
     device = content.device
     losses: dict[str, torch.Tensor] = {}
@@ -342,9 +383,45 @@ def compute_losses(
         candidates = (
             keys if keys is not None else pool_tokens(content[p : p + p * k])
         ).view(p, k, -1)
+        if style_block is not None:
+            t = slice(s_start + style_block.n, s_start + 2 * style_block.n)
+            mates = style_block.content_keys
+            queue = add_negatives(
+                queue,
+                mates if mates is not None else pool_tokens(content[t]),
+                style_block.works,
+            )
         losses["contrastive"] = mil_nce(
             anchors, candidates, loss_config.temperature, song_ids, queue
         )
+
+    if style_block is not None:
+        n = style_block.n
+        s, t = slice(s_start, s_start + n), slice(s_start + n, s_start + 2 * n)
+        # style contrastive: S against its album-mate T
+        if loss_config.style_weight > 0:
+            positives = style_block.style_keys
+            if positives is None:
+                positives = pool_tokens(style[t])
+            covers = style_block.cover_style_keys
+            if covers is None:
+                covers = pool_tokens(style[p:s_start])
+            losses["style_contrastive"] = mil_nce(
+                pool_tokens(style[s]),
+                positives.view(n, 1, -1),
+                loss_config.temperature,
+                style_block.performers,
+                add_negatives(style_block.queue, covers, style_block.cover_performers),
+            )
+        # style swap, the mirror of 2b: S's content with T's style rebuilds S
+        if loss_config.style_swap_weight > 0:
+            pred_content, pred_style = model.decode(content[s], style[t], n_frames)
+            losses["style_swap"] = standardized_mse(
+                pred_content, content_target[s], model.content_std,
+                loss_config.cosine_weight,
+            ) + standardized_mse(
+                pred_style, style_target[s], model.style_std, loss_config.cosine_weight
+            )
 
     # 2b. cover-swap reconstruction: decode(c_a, s_b) vs. B's mixes (low weight)
     if p > 0 and loss_config.swap_weight > 0:
@@ -382,6 +459,8 @@ def compute_losses(
         "swap": loss_config.swap_weight,
         "cycle": loss_config.cycle_weight,
         "decorrelation": loss_config.decorrelation_weight,
+        "style_contrastive": loss_config.style_weight,
+        "style_swap": loss_config.style_swap_weight,
     }
     total = sum(weights[name] * value for name, value in losses.items())
     return total, losses

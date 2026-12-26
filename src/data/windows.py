@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import random
 import subprocess
+from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -21,7 +22,7 @@ import torch
 from torch.utils.data import Dataset
 
 from src.data.augment import augment_waveform
-from src.data.manifest import PairEntry, TrackEntry
+from src.data.manifest import PairEntry, StylePairEntry, TrackEntry
 
 
 @dataclass(frozen=True)
@@ -140,13 +141,21 @@ class AlignedPairDataset(Dataset):
         return float(t_a[index]), float(t_b[index])
 
     def __getitem__(self, index: int) -> dict:
+        return self._cover_item(index)
+
+    def _cover_item(self, index: int, swap: bool = False) -> dict:
+        """The two aligned windows; swap=True exchanges the roles of A and B."""
         pair = self.pairs[index]
         config = self.config
+        key_a, key_b = pair.key_a, pair.key_b
         anchor_a, anchor_b = self._anchor(pair)
-        dur_a = self.durations[pair.key_a]
-        dur_b = self.durations[pair.key_b]
-        path_a = self.data_root / self.audio_paths[pair.key_a]
-        path_b = self.data_root / self.audio_paths[pair.key_b]
+        if swap:
+            key_a, key_b = key_b, key_a
+            anchor_a, anchor_b = anchor_b, anchor_a
+        dur_a = self.durations[key_a]
+        dur_b = self.durations[key_b]
+        path_a = self.data_root / self.audio_paths[key_a]
+        path_b = self.data_root / self.audio_paths[key_b]
 
         start_a = _clamped_start(anchor_a, dur_a, config.window_seconds)
         wave_a = decode_window(path_a, start_a, config)
@@ -180,10 +189,128 @@ class AlignedPairDataset(Dataset):
         return {
             "wave_a": wave_a,
             "waves_b": waves_b,  # (n_candidates, window_samples)
-            "key_a": pair.key_a,
-            "key_b": pair.key_b,
+            "key_a": key_a,
+            "key_b": key_b,
+            "start_a": start_a,
             "score": pair.score,
             "oti": pair.oti,
             "anchor_a": anchor_a,  # aligned window centers, seconds
             "anchor_b": anchor_b,
+        }
+
+
+class CoverStyleDataset(AlignedPairDataset):
+    """A cover pair plus a same-album pair, sharing recording A when possible.
+
+    Each item holds four windows:
+
+        A, B   an aligned cover pair, as in AlignedPairDataset
+        S, T   a style pair: one performer, two different works
+
+    If either side of the cover pair has an album-mate, that side becomes A, S
+    is A's own window *without* augmentation, and T is a random window of the
+    mate. B is then a hard negative for the style loss (S's content, another
+    style) and T one for the content loss (A's style, another content). Such an
+    item is "linked". Otherwise S and T come from a random performer, drawn
+    uniformly over performers so that prolific ones do not dominate.
+    """
+
+    def __init__(
+        self,
+        pairs: list[PairEntry],
+        tracks: list[TrackEntry],
+        data_root: Path,
+        config: WindowConfig,
+        style_pairs: list[StylePairEntry],
+        performers: dict[str, int],
+    ) -> None:
+        super().__init__(pairs, tracks, data_root, config)
+        self.performers = performers
+        mates: dict[str, list[str]] = defaultdict(list)
+        by_performer: dict[int, list[StylePairEntry]] = defaultdict(list)
+        for pair in style_pairs:
+            if min(
+                self.durations.get(pair.key_a, 0.0), self.durations.get(pair.key_b, 0.0)
+            ) < config.window_seconds:
+                continue
+            mates[pair.key_a].append(pair.key_b)
+            mates[pair.key_b].append(pair.key_a)
+            by_performer[pair.performer].append(pair)
+        if not by_performer:
+            raise ValueError("no usable style pairs")
+        self.mates = dict(mates)
+        self.by_performer = list(by_performer.values())
+        self.n_linked = sum(
+            p.key_a in self.mates or p.key_b in self.mates for p in self.pairs
+        )
+
+    def _random_start(self, key: str) -> float:
+        return random.uniform(0.0, self.durations[key] - self.config.window_seconds)
+
+    def __getitem__(self, index: int) -> dict:
+        pair = self.pairs[index]
+        a_linked, b_linked = pair.key_a in self.mates, pair.key_b in self.mates
+        swap = b_linked and (not a_linked or random.random() < 0.5)
+        item = self._cover_item(index, swap)
+        linked = a_linked or b_linked
+        if linked:
+            key_s, start_s = item["key_a"], item["start_a"]
+            key_t = random.choice(self.mates[key_s])
+        else:
+            style = random.choice(random.choice(self.by_performer))
+            key_s, key_t = random.sample((style.key_a, style.key_b), 2)
+            start_s = self._random_start(key_s)
+
+        def window(key: str, start: float) -> torch.Tensor:
+            return decode_window(
+                self.data_root / self.audio_paths[key], start, self.config
+            )
+
+        item |= {
+            "wave_s": window(key_s, start_s),
+            "wave_t": window(key_t, self._random_start(key_t)),
+            "key_s": key_s,
+            "key_t": key_t,
+            "performer_s": self.performers[key_s],
+            "performer_b": self.performers[item["key_b"]],
+            "linked": float(linked),
+        }
+        return item
+
+
+class StyleEvalDataset(Dataset):
+    """Held-out style pairs, one fixed (centred) window per recording."""
+
+    def __init__(
+        self,
+        style_pairs: list[StylePairEntry],
+        tracks: list[TrackEntry],
+        data_root: Path,
+        config: WindowConfig,
+    ) -> None:
+        self.tracks = {t.key: t for t in tracks if t.duration >= config.window_seconds}
+        self.pairs = [
+            p for p in style_pairs if p.key_a in self.tracks and p.key_b in self.tracks
+        ]
+        self.data_root = data_root
+        self.config = config
+
+    def __len__(self) -> int:
+        return len(self.pairs)
+
+    def _window(self, key: str) -> torch.Tensor:
+        track = self.tracks[key]
+        start = _clamped_start(
+            track.duration / 2.0, track.duration, self.config.window_seconds
+        )
+        return decode_window(self.data_root / track.audio, start, self.config)
+
+    def __getitem__(self, index: int) -> dict:
+        pair = self.pairs[index]
+        return {
+            "wave_s": self._window(pair.key_a),
+            "wave_t": self._window(pair.key_b),
+            "key_s": pair.key_a,
+            "key_t": pair.key_b,
+            "performer": pair.performer,
         }

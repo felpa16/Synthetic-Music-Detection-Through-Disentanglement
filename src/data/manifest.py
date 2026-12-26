@@ -63,6 +63,19 @@ class WindowPairEntry:
     n_frames: int
 
 
+@dataclass(frozen=True)
+class StylePairEntry:
+    """Two recordings by one performer of different works, assumed to share style.
+
+    Written by scripts/build_style_manifest.py from the mined same-artist pairs.
+    """
+
+    key_a: str
+    key_b: str
+    performer: int  # id shared with performers.json
+    relation: str  # "same_album" | "within_year"
+
+
 def manifest_dir(data_root: Path, split: str) -> Path:
     return data_root / "manifests" / split
 
@@ -84,6 +97,19 @@ def read_pairs(data_root: Path, split: str) -> list[PairEntry]:
     path = manifest_dir(data_root, split) / "pairs.jsonl"
     with open(path, encoding="utf-8") as f:
         return [PairEntry(**json.loads(line)) for line in f if line.strip()]
+
+
+def read_style_pairs(data_root: Path, split: str, held_out: bool) -> list[StylePairEntry]:
+    """The style positives to train on, or those of the held-out performers."""
+    name = "style_val_pairs.jsonl" if held_out else "style_pairs.jsonl"
+    with open(manifest_dir(data_root, split) / name, encoding="utf-8") as f:
+        return [StylePairEntry(**json.loads(line)) for line in f if line.strip()]
+
+
+def read_performers(data_root: Path, split: str) -> dict[str, int]:
+    """Track key -> performer id, for every track of the manifest."""
+    with open(manifest_dir(data_root, split) / "performers.json", encoding="utf-8") as f:
+        return json.load(f)
 
 
 def read_window_pairs(data_root: Path, split: str) -> list[WindowPairEntry]:

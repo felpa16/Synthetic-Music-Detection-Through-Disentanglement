@@ -56,6 +56,10 @@ class LossConfig:
     swap_weight: float = 0.25  # 2b cover-swap reconstruction (low weight)
     cycle_weight: float = 0.25  # 2c latent cycle-consistency
     decorrelation_weight: float = 0.1
+    # Style terms, used only when data.style_pairs is on (experiments.md, 26-28)
+    style_weight: float = 1.0  # contrastive on style tokens, same-album positives
+    style_swap_weight: float = 0.1  # decode(c_S, s_T) vs. S, T an album-mate of S;
+    # low because two songs of one album are not one arrangement
     temperature: float = 0.1  # contrastive temperature
     negative_queue: int = 0  # extra contrastive negatives kept from earlier
     # steps (0 = off). Default off until a real run validates the momentum
@@ -119,6 +123,7 @@ class DataConfig:
     batch_pairs: int = 8  # aligned pairs per step
     batch_tracks: int = 8  # extra plain-reconstruction windows per step
     n_candidates: int = 1  # B-windows per pair (MIL-NCE when > 1)
+    style_pairs: bool = False  # add one same-album pair (2 windows) per cover pair
     num_workers: int = 2
     val_max_batches: int = 0  # cap validation batches; 0 = full pass
     augment: AugmentConfig = field(default_factory=AugmentConfig)

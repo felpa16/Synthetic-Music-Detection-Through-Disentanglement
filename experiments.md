@@ -5497,4 +5497,278 @@ The author judged the pairs blind, on the Mac, in
   * The added pairs reuse no recording already in the session, so none of
     them is heard twice.
 
+### Follow-up (2026-12-25): the style-code leak is not the only explanation
+
+A discussion, not a run.
+
+* *Claude's proposal:* before building the style loss, score `mqa-w100`'s
+  style tokens on val50 cover retrieval (section 25's test of failure (ii)),
+  and use the result to decide whether the style loss is worth building.
+* *The author's correction:* that assumes the style code leaking content is
+  why disentanglement failed. The content signal may simply be bad: covers of
+  one work share less content than expected, as the listening of section 22
+  found. Style positives from the same album may be a better signal whether or
+  not the style code leaks.
+* *Accepted.* The two explanations are separate and can both hold.
+  * Bad positives damage z_c: it learns whatever covers do share, which can
+    include genre and production. Evidence: the listening (direct), and
+    section 21's between-work directions (indirect, on MERT, not on z_c).
+  * The leak concerns z_s. It follows from the losses, but is not measured.
+  * So the retrieval test does not decide whether to build the style loss. It
+    stays as the "before" value for the arms of this section.
+* *What style pairs do not replace.* The content loss still needs positives
+  that share content and differ in style. Style pairs give it hard negatives
+  (A': same style, different content), not positives. Candidates: strictly
+  filtered covers, style-only augmentation, or both.
+* *Suggested change to the arms, not decided:* add one with strict covers and
+  no style loss, to separate the effect of cleaner content positives from the
+  effect of style pairs.
+
+**Second exchange (2026-12-25): is a content contrastive needed at all?**
+
+* *The author's argument:* with a style contrastive in place, penalise style
+  in z_c and let reconstruction fill it with whatever z_s lacks. That should
+  be content. It is the first iteration's logic, mirrored.
+* *Accepted:* the logic is the same, so Claude's "the content loss still needs
+  positives" was too strong. A content contrastive is not strictly required.
+* *Why the residual route is weak, in either direction:*
+  * It needs strong reconstruction to fill the residual code. Ours is near
+    1.78, against ~2.0 for predicting the mean (section 9).
+  * It needs a penalty on style in z_c. Decorrelation also penalises the
+    legitimate dependence (section 25). Pushing z_c(A) away from z_c(A') does
+    not remove style: the two can differ in content and both still carry it.
+  * The residual of "what an album shares" is not only content. It includes
+    style that varies within an album or a song: dynamics, arrangement,
+    guests.
+* *The author's alternative, preferred by both:* two contrastive losses at
+  once, style pairs for z_s and improved content pairs for z_c.
+* *Arms suggested, not decided:* (a) current; (b) strict covers, no style
+  loss; (c) style pairs, no content contrastive (the residual argument);
+  (d) both. (d) first, against (b).
+
+---
+
+## 27. A stricter cover filter (2026-12-25)
+
+**Decided (the author):** build the stricter cover filter first, then train
+section 26's run D, with style pairs and strict covers together.
+
+Script written, not run: `scripts/filter_covers.py`.
+
+* *Unit.* The anchor, not the pair. `align_covers.py` scores a whole track, but
+  training centres a 20 s window on any path point. Each anchor is now judged
+  by its own two windows.
+* *Coverage ≥ 0.8.* The share of each window's beats matched one to one inside
+  the other window. Targets mechanisms 4 and 5 of section 22: windows past the
+  aligned stretch, gaps, and tempo differences.
+* *Chroma correlation,* after the OTI and after subtracting each track's mean
+  chroma. An absolute measure, against mechanism 2 (matches relative to each
+  pair). The subtraction removes the credit for merely sharing a key.
+* *Calibration without labels.* 5,000 pairs from different works go through the
+  same alignment and filter. The threshold is the lowest with an estimated
+  false share ≤ 5 %.
+* *Pairs dropped outright:* same performer, same video, near-duplicate
+  recordings.
+* *Selection.* Up to K = 40 per work, fresh recordings first, then the higher
+  correlation. Every alignment on disk is a candidate. Works may stay below K.
+* *Output.* `manifests/train_w100_strict/`, whose alignment files hold only the
+  accepted anchors, so the training, extraction and listening code reads them
+  unchanged.
+
+**What it cannot catch.** Chroma is harmony, so a pair with the same chords and
+another melody passes. Nor does the null cover two sections of one song that
+share a progression. Listening is the check.
+
+**What to decide from the counts.** The step budget is fixed, so fewer pairs
+means more passes over each one, which sections 5–9 tied to memorisation. If
+too few survive, align more candidates per work before loosening the filter.
+
+### Dry run (2026-12-25)
+
+`filter_covers.py --dry-run` on `train_w100`, defaults (coverage 0.8).
+
+* 78,314 pairs fail the whole-track score, 72 share a performer, 10 are
+  near-duplicates, 4 have no window that fits. 46,002 reach the window test.
+
+| corr (coverage 0.8) | pairs | works | null passing, of 5,000 | est. false |
+|---|---|---|---|---|
+| 0.20 | 25,613 | 952 | 30 | 2.9 % |
+| 0.40 | 24,765 | 945 | 10 | 1.0 % |
+| 0.50 | 22,455 | 940 | 4 | 0.4 % |
+| 0.60 | 16,870 | 887 | 0 | 0.0 % |
+| 0.70 | 9,377 | 690 | 0 | 0.0 % |
+
+| coverage (corr 0.20) | pairs | works | est. false |
+|---|---|---|---|
+| 0.5 | 44,647 | 957 | 14.2 % |
+| 0.7 | 34,706 | 957 | 7.3 % |
+| 0.8 | 25,613 | 952 | 2.9 % |
+| 0.9 | 12,724 | 883 | 0.2 % |
+
+* At corr 0.20 and the cap of 40: 22,589 pairs, 952 works, 21,124 recordings,
+  median 23 pairs per work, 59 works below 5.
+* *The calibration did not choose a threshold.* 0.20 is the bottom of the grid
+  and already meets the 5 % target, so coverage does nearly all the work
+  against unrelated songs. The null says nothing about the errors that remain:
+  another section of the same song, or the same chords with another melody.
+* *Recommended (Claude), not yet decided:* `--min-corr 0.5`. It costs 12 % of
+  the pairs and 12 works. Above 0.55 the losses accelerate.
+* *Next:* write the set and listen to 30 pairs.
+
+### Listening to 30 strict pairs (the author, 2026-12-25)
+
+`data/results/listen-strict-pairs/pairs.csv`, one pair per work, labelled
+without seeing the scores. No notes were written.
+
+| verdict | n | share | Wilson 95 % | median whole-track score |
+|---|---|---|---|---|
+| y | 11 | 0.37 | [0.22, 0.54] | 0.254 |
+| p | 12 | 0.40 | [0.25, 0.58] | 0.352 |
+| n | 7 | 0.23 | [0.12, 0.41] | 0.253 |
+
+* Counting p as 0.5, 0.57. The same-album style pairs scored 0.72 on their own
+  question (section 26).
+* The 0.4 % estimated false share at corr 0.5 is far below the 23 % heard as
+  different content. The null covers unrelated songs only, as warned.
+* All 7 n lie below a whole-track score of 0.33; the 12 pairs above it are
+  4 y and 8 p. That cut was read off these labels, on 12 pairs. It would remove
+  n without raising the share of y.
+* *Not known:* whether this improves on the old pairs, which were never
+  labelled with the same key; and whether p means "half the window" or "same
+  chords, another melody".
+* *Next:* join the labels with each window's correlation and coverage.
+
+**The labels against the window measurements (2026-12-25).** AUC over the 30
+pairs, bootstrap 95 % by pair:
+
+| measure | y or p against n | y against p or n |
+|---|---|---|
+| chroma correlation | 0.80 [0.61, 0.95] | 0.66 [0.44, 0.85] |
+| accepted anchors in the pair | 0.77 [0.58, 0.92] | 0.75 [0.56, 0.91] |
+| coverage (all ≥ 0.8 already) | 0.55 [0.28, 0.80] | 0.73 [0.54, 0.89] |
+| whole-track score | 0.70 [0.49, 0.87] | 0.46 [0.23, 0.70] |
+
+| kept if | y | p | n |
+|---|---|---|---|
+| corr ≥ 0.50 (this set) | 11 | 12 | 7 |
+| corr ≥ 0.55 | 8 | 9 | 2 |
+| corr ≥ 0.60 | 6 | 7 | 1 |
+| corr ≥ 0.55 and ≥ 50 anchors | 8 | 5 | 1 |
+
+* The bad pairs do cluster near 0.50: 5 of the 7 n are below 0.54. The
+  author's argument for a stricter threshold holds.
+* Correlation separates n from the rest. It does not clearly separate y from p.
+* The anchor counts were taken at corr 0.5; a higher threshold lowers them.
+* All cuts are read off the same 30 labels, 7 of them n. They need a fresh
+  sample before they count as a result.
+* *Suggested, not decided:* corr 0.55 with a higher `--min-anchors`, sized by
+  dry runs, then 30 new pairs.
+
+**What the p labels were (the author, 2026-12-25).** Mostly the same chords and
+part of the same melodies, with one window holding more: added melodies,
+rhythmic instruments or voices. Others had roughly the same chords and
+melodies, different enough to notice.
+
+* *Reading (Claude):* most p are usable positives. Added rhythm instruments and
+  voices are largely arrangement, which z_c should ignore. An added melody is
+  content that only one side has, so those pairs are noisier. The filter
+  should be judged on its share of n, not of y.
+* On that reading the first set had 23 usable pairs of 30, and at corr ≥ 0.55
+  it has 17 of 19.
+
+**Dry runs at corr 0.55** (after the cap of 40):
+
+| `--min-anchors` | pairs | works | recordings | median per work | works below 5 |
+|---|---|---|---|---|---|
+| 8 | 17,799 | 925 | 16,797 | 16 | 147 |
+| 30 | 14,538 | 883 | 13,803 | 13 | 240 |
+| 50 | 12,625 | 835 | 12,034 | 11 | 267 |
+
+* *Suggested, not decided:* 8. Among the labelled pairs at corr ≥ 0.55, asking
+  for 30 removes one n and one p, and it costs 3,261 pairs and 42 works.
+* *Next:* write that set and label 30 new pairs (seed 1). Proposed gate: at
+  most 3 n of 30.
+
+**Decided (the author, 2026-12-25): corr 0.70, not 0.55.** The set is
+rewritten at `--min-corr 0.7 --min-anchors 8`: at most 9,377 pairs over 690
+works before the cap of 40.
+
+* *For it:* the three labelled pairs above 0.70 were all y, and `mqa-w25`
+  trained well on ~8.7 k pairs over 241 works.
+* *Cost:* 3 of the 11 labelled y and none of the 12 p remain, and each pair is
+  repeated about twice as often as at 0.55.
+* *Next:* 30 new pairs from this set (seed 1). Also note whether the two sides
+  still differ in style, since near-copies teach z_c little.
+
+---
+
+## 28. Run D: style pairs and strict covers together (2026-12-25)
+
+**Requested (the author):** retrain the encoders on the corr ≥ 0.70 covers with
+a style contrastive loss. Code written, not run. When it was written, the 30
+labels of the 0.70 set were still blank and the same-album pairs had not been
+seen on the Mac.
+
+* *Data.* `scripts/build_style_manifest.py` adds `style_pairs.jsonl` (same
+  album only), `performers.json`, and one validation pair for each of 300
+  held-out performers, whose pairs are never style positives.
+* *Batch.* 3 cover pairs and 3 style pairs, 12 windows, no plain tracks. When a
+  side of the cover pair has an album-mate, the style pair starts from that
+  same window ("linked"). Then the cover is the style loss's hard negative and
+  the album-mate the content loss's. Otherwise the style pair comes from a
+  performer drawn uniformly.
+* *Style InfoNCE,* weight 1, with its own momentum encoder and queue.
+  Same-performer entries are masked.
+* *Style swap,* weight 0.1: decode(c_S, s_T) → S.
+* *Decorrelation* 0. *Queues* 2,700, i.e. 900 steps of content keys, as in
+  `mqa-w100`. *Augmentation* on. *Layer mixes* unfrozen, from uniform.
+* *Validation* reports the 2×2 every time:
+
+  | | covers | performers |
+  |---|---|---|
+  | content tokens | `content_work_map`, high | `content_performer_map`, low |
+  | style tokens | `style_work_map`, low | `style_performer_map`, high |
+
+* *best.pt* is chosen on `both_map`, the geometric mean of the two high cells.
+  The leakage cells are reported, not optimised.
+
+**Caveats.**
+* At most 9,377 cover pairs and 3 per step means at least 28 passes in 87,372
+  steps, more than any earlier run made before its best checkpoint except
+  `mqa-w25` (~25).
+* Album-mates share production, so the style task can be solved partly by
+  mastering or upload cues (section 26, risk 1).
+* The held-out performers' recordings can still appear in cover pairs, for this
+  run and for the earlier ones.
+* `val/contrastive` uses 3 pairs per batch instead of 4, so it is not
+  comparable with earlier runs. The retrieval metrics are.
+* Run D changes the covers, the style terms, decorrelation and the batch at
+  once. Attributing a gain to the style pairs needs arm (b), strict covers
+  alone.
+
+**Before launching:** score `mqa-w100` on the same 2×2 with
+`evaluate_encoder.py --style-manifest`. That is the "before" row.
+
+### The same-album pairs, from MusicBrainz's bulk dump (2026-12-26)
+
+* *The API route failed.* After ~12 hours `mine_artist_pairs.py` had done 1,850
+  of 30,907 lookups, with about a week left: the server answered 503 "busy".
+* *Replacement:* `scripts/mine_album_pairs.py` streams the canonical data dump
+  of 2026-12-17 (32.3 M rows) once and matches it locally. 14 minutes, nearly
+  all of it download. The matches are saved, so rebuilding takes a second.
+* *Result:* 17,954 of 30,907 recordings found (58 %). **5,740 same-album pairs,
+  2,648 performers, 7,515 recordings;** 1,769 performers have a single pair.
+* *Check against 1,753 API lookups:* songs found 957 by the API, 984 by the
+  dump, 936 by both. Where the API knew both albums, 237 of the dump's 270
+  pairs agree (88 %). Several of the other 33 share a real album that the API
+  did not pick.
+* *Excluded by name:* compilations, live albums, bootlegs, and self-titled
+  albums, since an artist may have several. The dump gives no release type, so
+  some compilations remain.
+* *No within_year pairs:* the dump has no dates.
+* *Smaller than assumed.* 300 performers go to validation. With 3 style pairs
+  per step, 87,372 steps draw about 260,000 style pairs from roughly 5,000, i.e.
+  ~50 each. The windows are random, but the style side now also repeats more
+  than any earlier run. Watch `style_performer_map` for an early peak.
+
 ---

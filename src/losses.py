@@ -160,6 +160,8 @@ class ContentQueue(nn.Module):
 class MomentumContentEncoder(nn.Module):
     """EMA copy of the content path, producing the keys a ContentQueue holds.
 
+    branch="style" copies the style path instead, for the style contrastive.
+
     Without this a queue is not merely stale, it is *mis-specified*. The
     positive is produced by the current encoder while the queued negatives were
     produced by older ones, so "was this vector made by the encoder as it is
@@ -179,11 +181,17 @@ class MomentumContentEncoder(nn.Module):
     is a close approximation and avoids changing the checkpoint format.
     """
 
-    def __init__(self, model: DisentanglementModel, momentum: float = 0.999) -> None:
+    def __init__(
+        self,
+        model: DisentanglementModel,
+        momentum: float = 0.999,
+        branch: str = "content",
+    ) -> None:
         super().__init__()
         self.momentum = float(momentum)
-        self.encoder = copy.deepcopy(model.content_encoder)
-        self.bottleneck = copy.deepcopy(model.content_bottleneck)
+        self.branch = branch
+        self.encoder = copy.deepcopy(getattr(model, f"{branch}_encoder"))
+        self.bottleneck = copy.deepcopy(getattr(model, f"{branch}_bottleneck"))
         for parameter in self.parameters():
             parameter.requires_grad_(False)
 
@@ -192,8 +200,8 @@ class MomentumContentEncoder(nn.Module):
         """key <- m * key + (1 - m) * query, after the optimizer has stepped."""
         m = self.momentum
         pairs = (
-            (self.encoder, model.content_encoder),
-            (self.bottleneck, model.content_bottleneck),
+            (self.encoder, getattr(model, f"{self.branch}_encoder")),
+            (self.bottleneck, getattr(model, f"{self.branch}_bottleneck")),
         )
         for target, source in pairs:
             for pt, ps in zip(target.parameters(), source.parameters()):
@@ -203,7 +211,7 @@ class MomentumContentEncoder(nn.Module):
 
     @torch.no_grad()
     def forward(self, content_mix: torch.Tensor) -> torch.Tensor:
-        """Content mix -> pooled, L2-normalized key vectors (B, token_dim)."""
+        """This branch's mix -> pooled, L2-normalized key vectors (B, token_dim)."""
         return pool_tokens(self.bottleneck(self.encoder(content_mix)))
 
 
