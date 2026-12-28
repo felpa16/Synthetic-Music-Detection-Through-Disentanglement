@@ -121,18 +121,22 @@ VIEWS = ("all8", "mean")
 
 
 class Encoders:
-    """MERT once, then both frozen encoders: (B, L) -> (B, 4 * n_tokens, token_dim)."""
+    """MERT once, then each frozen encoder in turn.
 
-    def __init__(self, old: Path, new: Path, device: torch.device) -> None:
+    (B, L) -> (B, 2 * n_encoders * n_tokens, token_dim): content, style, per encoder.
+    """
+
+    def __init__(self, checkpoints: list[Path], device: torch.device) -> None:
         self.device = device
         self.models, configs = [], []
-        for path in (old, new):
+        for path in checkpoints:
             model, config = load_frozen_encoder(path, device)
             self.models.append(model)
             configs.append(config)
-        a, b = configs
-        if a.mert.model_name != b.mert.model_name or a.bottleneck != b.bottleneck:
-            raise SystemExit("the two encoders differ in MERT model or token shape")
+        a = configs[0]
+        if any(a.mert.model_name != b.mert.model_name or a.bottleneck != b.bottleneck
+               for b in configs[1:]):
+            raise SystemExit("the encoders differ in MERT model or token shape")
         self.mert = MertExtractor(a.mert).to(device)
         self.micro_batch = a.mert.micro_batch
         self.autocast = (torch.autocast("cuda", dtype=torch.bfloat16)
@@ -416,7 +420,7 @@ def main() -> None:
 
     def encoders() -> Encoders:  # built only if something is left to cache
         if not loaded:
-            loaded.append(Encoders(args.old, args.new, device))
+            loaded.append(Encoders([args.old, args.new], device))
         return loaded[0]
 
     identity = {"old_sha256": file_sha256(args.old), "new_sha256": file_sha256(args.new),

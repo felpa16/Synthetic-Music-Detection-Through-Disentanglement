@@ -98,10 +98,12 @@ GENERATOR_DIRS: dict[str, tuple[str, ...]] = {"diffrhythm": ("diffrhythm", "diff
 AUDIO_SUFFIXES = (".mp3", ".wav", ".flac", ".m4a", ".ogg", ".opus", ".webm")
 
 # The per-window terms stored for every window, by checkpoint kind:
-# train_flow.py's factorized detector, or train_mert_flow.py's MERT-only flow.
+# train_flow.py's factorized detector, train_mert_flow.py's MERT-only flow, or
+# train_style_flow.py's flow on the style tokens alone.
 TERMS = {
     "disentangled": ("style_given_content", "content", "gaussian"),
     "mert_flow": ("flow", "gaussian"),
+    "style_flow": ("flow", "gaussian"),
 }
 
 # What changing the run would invalidate: scores.jsonl is only reused when
@@ -402,6 +404,17 @@ class Scorer:
             self.encoder_path, self.device
         )
         self.mert = MertExtractor(self.encoder_config.mert).to(self.device)
+        self.window_seconds = float(self.flow_config.data.window_seconds)
+        self.sample_rate = int(self.encoder_config.mert.sample_rate)
+        self.micro_batch = int(self.encoder_config.mert.micro_batch)
+        if self.kind == "style_flow":
+            from consolidate import file_sha256
+            from train_style_flow import load_style_flow
+
+            if file_sha256(self.encoder_path) != checkpoint["encoder_sha256"]:
+                raise SystemExit(f"{self.encoder_path} is not the encoder this flow was trained on")
+            self.style_flow, _, _ = load_style_flow(flow_path, self.device)
+            return
 
         bottleneck = self.encoder_config.bottleneck
         self.detector = FlowDetector(bottleneck, self.flow_config.flow).to(self.device)
@@ -412,10 +425,6 @@ class Scorer:
         self.baseline.eval()
         if not bool(self.detector.style_flow.whitener.initialized):
             raise SystemExit(f"{flow_path}: whitening statistics were never fitted")
-
-        self.window_seconds = float(self.flow_config.data.window_seconds)
-        self.sample_rate = int(self.encoder_config.mert.sample_rate)
-        self.micro_batch = int(self.encoder_config.mert.micro_batch)
 
     def _init_mert_flow(self, flow_path: Path, mert_class) -> None:
         from train_mert_flow import load_mert_flow
@@ -449,6 +458,9 @@ class Scorer:
             content, style = self.encode_windows(
                 self.mert, self.encoder, batch, self.micro_batch, self.autocast
             )
+            if self.kind == "style_flow":
+                terms = self.style_flow.log_probs(style)
+                return {t: terms[t].float().cpu().tolist() for t in self.terms}
             terms = self.detector.log_probs(content, style)
             gaussian = self.baseline.log_prob(content, style)
         return {
@@ -670,6 +682,12 @@ def aggregate(values: np.ndarray, method: str, percentile: float) -> float:
 
 def views(alpha: float, kind: str = "disentangled") -> dict[str, tuple[str, Callable[[dict], float]]]:
     """Name -> (label, per-window score). 'score' is the one that is plotted."""
+    if kind == "style_flow":
+        return {
+            "score": ("log p(style)", lambda w: w["flow"]),
+            "flow": ("log p(style)", lambda w: w["flow"]),
+            "gaussian": ("full-covariance Gaussian log p(style)", lambda w: w["gaussian"]),
+        }
     if kind == "mert_flow":
         return {
             "score": ("log p(MERT mix)", lambda w: w["flow"]),
@@ -824,7 +842,12 @@ def print_summary(summary: dict, order: list[str]) -> None:
             line += f"{a['score']:>8.3f}" + "".join(f"{a[c]:>7.3f}" for c in columns)
             line += f"{entry['below_threshold']:>8.1%}"
         print(line)
-    if summary.get("kind") == "mert_flow":
+    if summary.get("kind") == "style_flow":
+        legend = (
+            "flow = the style-token flow (= score), gauss = the full-covariance "
+            "Gaussian on the same tokens;"
+        )
+    elif summary.get("kind") == "mert_flow":
         legend = (
             "flow = the MERT-only flow (= score), gauss = the full-covariance "
             "Gaussian on the same features;"
@@ -1018,7 +1041,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--flow-checkpoint", type=Path, required=True,
                         help="flow_last.pt written by train_flow.py, or "
-                        "mert_flow_last.pt written by train_mert_flow.py")
+                        "mert_flow_last.pt written by train_mert_flow.py, or "
+                        "style_flow_best.pt written by train_style_flow.py")
     parser.add_argument("--encoder-checkpoint", type=Path,
                         help="default: the one recorded in the flow checkpoint")
     parser.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT,
