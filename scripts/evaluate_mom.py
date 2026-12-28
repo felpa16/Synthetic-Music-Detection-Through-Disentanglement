@@ -49,6 +49,14 @@ Scoring is resumable: songs already in scores.jsonl are skipped, and sources
 are interleaved, so an interrupted run still covers all five evenly. Raising
 --per-source later extends the same deterministic sample.
 
+The dashed line is by default a quantile of the very human songs being drawn,
+so the human false-positive rate is --fpr by construction. A deployable
+threshold has to be fixed beforehand: score the validation humans once
+(--human-split val50 --per-source 0 --generators, with no generator named) into
+their own --out-dir, then pass that directory as --threshold-from. The line is
+then the validation quantile and the human row reports the false-positive rate
+it really reaches.
+
 MoM audio is read from s3://BUCKET/{mom-prefix}/{generator}/ or, if that is
 empty, from the fetch_mom.py layout {mom-prefix}/audio/{generator}/. Pass
 --mom-root to read a local mirror instead. Human audio comes from --data-root,
@@ -753,7 +761,9 @@ def summarize(
     percentile: float,
     fpr: float,
     kind: str = "disentangled",
+    fixed_threshold: tuple[float, str] | None = None,
 ) -> tuple[dict, dict[str, np.ndarray]]:
+    """fixed_threshold: (value, the human split it was estimated on)."""
     per_view = {
         name: song_scores(records, fn, method, percentile)
         for name, (_, fn) in views(alpha, kind).items()
@@ -761,6 +771,8 @@ def summarize(
     scores = per_view["score"]
     human = scores.get(HUMAN, np.array([]))
     threshold = finite_quantiles(human, [fpr])[0] if len(human) else float("nan")
+    if fixed_threshold is not None:
+        threshold = fixed_threshold[0]
     skipped: dict[str, int] = {}
     for record in records:
         if not record["windows"]:
@@ -777,15 +789,15 @@ def summarize(
             "q1": q1,
             "median": median,
             "q3": q3,
+            "below_threshold": (
+                float(np.mean(values[~np.isnan(values)] < threshold)) if len(values) else float("nan")
+            ),
         }
         if source != HUMAN:
             entry["auroc"] = {
                 name: auroc(per_view[name].get(HUMAN, np.array([])), per_view[name].get(source, np.array([])))
                 for name in per_view
             }
-            entry["below_threshold"] = (
-                float(np.mean(values[~np.isnan(values)] < threshold)) if len(values) else float("nan")
-            )
         sources[source] = entry
 
     synthetic = [s for s in order if s != HUMAN]
@@ -799,7 +811,11 @@ def summarize(
         "percentile": percentile if method == "percentile" else None,
         "kind": kind,
         "views": {name: label for name, (label, _) in views(alpha, kind).items()},
-        "threshold": {"human_quantile": fpr, "value": threshold},
+        "threshold": {
+            "human_quantile": fpr,
+            "value": threshold,
+            "from_split": fixed_threshold[1] if fixed_threshold else None,  # None: these humans
+        },
         "sources": sources,
         "all_synthetic": {
             "songs": int(len(pooled["score"])),
@@ -820,9 +836,13 @@ def summarize(
 def print_summary(summary: dict, order: list[str]) -> None:
     fpr = summary["threshold"]["human_quantile"]
     print(f"\nsong score = {summary['views']['score']}, {summary['aggregate']} over windows")
+    split = summary["threshold"]["from_split"]
+    origin = (
+        f"fixed on {split}; the human row's 'below' is the false-positive rate reached"
+        if split else "estimated on the same human songs, so 'below' is in-sample"
+    )
     print(
-        f"threshold = human {fpr:.0%} quantile = {summary['threshold']['value']:.2f} "
-        f"(estimated on the same human songs, so 'below' is in-sample)\n"
+        f"threshold = human {fpr:.0%} quantile = {summary['threshold']['value']:.2f} ({origin})\n"
     )
     short = {"style_given_content": "s|c", "content": "c", "gaussian": "gauss", "flow": "flow"}
     columns = [v for v in summary["views"] if v != "score"]
@@ -841,6 +861,8 @@ def print_summary(summary: dict, order: list[str]) -> None:
             a = entry["auroc"]
             line += f"{a['score']:>8.3f}" + "".join(f"{a[c]:>7.3f}" for c in columns)
             line += f"{entry['below_threshold']:>8.1%}"
+        elif split:
+            line += f"{'':>8}" + f"{'':>7}" * len(columns) + f"{entry['below_threshold']:>8.1%}"
         print(line)
     if summary.get("kind") == "style_flow":
         legend = (
@@ -859,7 +881,7 @@ def print_summary(summary: dict, order: list[str]) -> None:
         )
     print(
         f"\nAUROC = P(human scores higher). {legend}\n"
-        f"below = share of songs under the threshold (detected at {fpr:.0%} FPR)."
+        f"below = share of songs under the threshold (detected at a nominal {fpr:.0%} FPR)."
     )
 
 
@@ -960,7 +982,10 @@ def plot(
             fontsize=12, color=INK, fontweight="bold" if source == HUMAN else "normal",
         )
         if source == HUMAN:
-            note = f"n = {entry['songs']}\nreference"
+            note = f"n = {entry['songs']}\n" + (
+                f"{entry['below_threshold']:.1%} below line"
+                if summary["threshold"]["from_split"] else "reference"
+            )
         else:
             note = (
                 f"n = {entry['songs']}\nAUROC {entry['auroc']['score']:.3f}\n"
@@ -989,7 +1014,8 @@ def plot(
         left, at(0.66),
         f"{flow_name} · {method} over {run.get('windows_per_song', '?')} × "
         f"{run.get('window_seconds', '?'):g} s windows per song · one dot per song · "
-        f"band = IQR, bar = median · dashed = human {summary['threshold']['human_quantile']:.0%} quantile",
+        f"band = IQR, bar = median · dashed = {summary['threshold']['from_split'] or 'human'} "
+        f"{summary['threshold']['human_quantile']:.0%} quantile",
         fontsize=9, color=INK_2, ha="left",
     )
     fig.text(left, at(top - 0.12), "← less like the human training music (OOD)",
@@ -1000,6 +1026,39 @@ def plot(
     out.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out, dpi=dpi, facecolor=SURFACE)
     plt.close(fig)
+
+
+def threshold_from(
+    directory: Path, run: dict, alpha: float, kind: str, args: argparse.Namespace
+) -> tuple[float, str]:
+    """(--fpr quantile of another run's human songs, that run's human split).
+
+    The other run must be the same detector on the same kind of windows, scored
+    on other humans; its songs are aggregated as this figure's are.
+    """
+    run_path = directory / "run.json"
+    if not run_path.exists():
+        raise SystemExit(f"--threshold-from: no run.json in {directory}")
+    other = json.loads(run_path.read_text(encoding="utf-8"))
+
+    def detector(r: dict) -> tuple:
+        flow = Path(r["flow_checkpoint"]).parts[-2:]  # relative or absolute
+        return flow, r["window_seconds"], r["windows_per_song"]
+
+    if detector(other) != detector(run):
+        raise SystemExit(
+            f"--threshold-from: {directory} scored {detector(other)}, not {detector(run)}"
+        )
+    if other["human_split"] == run["human_split"]:
+        raise SystemExit(f"--threshold-from: {directory} holds the same split, {run['human_split']}")
+    view = views(alpha, kind)["score"][1]
+    scores = song_scores(
+        read_records(directory / "scores.jsonl"), view, args.aggregate, args.percentile
+    )
+    if HUMAN not in scores:
+        raise SystemExit(f"--threshold-from: no human songs scored in {directory}")
+    print(f"threshold from {len(scores[HUMAN])} {other['human_split']} songs in {directory}")
+    return finite_quantiles(scores[HUMAN], [args.fpr])[0], other["human_split"]
 
 
 def report(args: argparse.Namespace) -> None:
@@ -1016,8 +1075,9 @@ def report(args: argparse.Namespace) -> None:
     alpha = args.alpha if args.alpha is not None else run.get("alpha", 1.0)
 
     kind = run.get("kind", "disentangled")
+    fixed = threshold_from(args.threshold_from, run, alpha, kind, args) if args.threshold_from else None
     summary, scores = summarize(
-        records, order, alpha, args.aggregate, args.percentile, args.fpr, kind
+        records, order, alpha, args.aggregate, args.percentile, args.fpr, kind, fixed
     )
     summary["run"] = run
     print_summary(summary, order)
@@ -1060,8 +1120,8 @@ def parse_args() -> argparse.Namespace:
                         help="S3 prefix of the MoM mirror (default: mom)")
     parser.add_argument("--mom-root", type=Path, default=None,
                         help="read MoM from this local directory instead of S3")
-    parser.add_argument("--generators", nargs="+", default=list(GENERATORS),
-                        help="MoM generators, in plotting order")
+    parser.add_argument("--generators", nargs="*", default=list(GENERATORS),
+                        help="MoM generators, in plotting order; none = humans only")
     parser.add_argument("--per-source", type=int, default=300,
                         help="songs per source, sampled deterministically (0 = all)")
     parser.add_argument("--windows-per-song", type=int, default=4)
@@ -1087,6 +1147,9 @@ def parse_args() -> argparse.Namespace:
                         help="with --aggregate percentile")
     parser.add_argument("--fpr", type=float, default=0.05,
                         help="human quantile drawn as the dashed threshold")
+    parser.add_argument("--threshold-from", type=Path, default=None, metavar="DIR",
+                        help="take the threshold from the human songs of this other "
+                        "--out-dir (e.g. val50) instead of from the plotted ones")
     parser.add_argument("--xlim", type=float, nargs=2, metavar=("LO", "HI"),
                         help="x range; songs beyond it are drawn as arrows at the edge")
     parser.add_argument("--figure", default="ood_axes.png")
