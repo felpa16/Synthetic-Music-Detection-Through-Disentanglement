@@ -2,10 +2,12 @@
 """Cache every representation the disentanglement probes read, one row per window.
 
 Step 3 of experiments.md section 25's plan; train_disentanglement_probes.py reads
-the result. Two sets of windows:
+the result. Three sets of windows:
 
   factory      the cover-factory grid (factory_grid.py): --windows-per-track
                windows of each recording under {data-root}/audio/{split}/
+  songs        ten held-out songs, each by many performers (splits/song_probe.csv,
+               see song_set.py), --windows-per-track windows of each
   hooktheory   the windows fetch_hooktheory.py cut, {data-root}/hooktheory/
 
 and, for each window, with NAME = each checkpoint's folder name:
@@ -59,13 +61,14 @@ from consolidate import file_sha256  # noqa: E402
 from evaluate_mom import window_starts  # noqa: E402
 from factory_grid import grid_tracks  # noqa: E402
 from shs100k_meta import DEFAULT_DATA_ROOT, SPLITS, existing_audio  # noqa: E402
+from song_set import read_selection  # noqa: E402
 from src.data.windows import WindowConfig, decode_window  # noqa: E402
 from src.models import DisentanglementModel, MertExtractor  # noqa: E402
 from src.training import pick_device  # noqa: E402
 from train_flow import load_frozen_encoder  # noqa: E402
 
 PATCH_BEATS = 16  # chroma_condition.py's default
-SETS = ("factory", "hooktheory")
+SETS = ("factory", "songs", "hooktheory")
 
 
 # --------------------------------------------------------------------------
@@ -88,6 +91,24 @@ def factory_items(args: argparse.Namespace) -> list[dict]:
         for start in window_starts(duration, args.window_seconds, args.windows_per_track)
     ]
     print(f"factory: {len(keys)} of {len(grid)} recordings on disk, {len(items)} windows")
+    return items
+
+
+def song_items(args: argparse.Namespace) -> list[dict]:
+    selection = read_selection()
+    audio = {}
+    for split in SPLITS:
+        audio |= existing_audio(args.data_root, split)
+    chosen = [r for r in selection if r["key"] in audio]
+    with ThreadPoolExecutor(8) as pool:
+        durations = list(pool.map(probe_duration, [audio[r["key"]] for r in chosen]))
+    items = [
+        {"id": r["key"], "start": start, "path": str(audio[r["key"]]),
+         "song": r["song"], "performer": r["performer"], "set": r["set"]}
+        for r, duration in zip(chosen, durations)
+        for start in window_starts(duration, args.window_seconds, args.windows_per_track)
+    ]
+    print(f"songs: {len(chosen)} of {len(selection)} recordings on disk, {len(items)} windows")
     return items
 
 
@@ -284,7 +305,8 @@ def main() -> None:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--sets", nargs="+", choices=SETS, default=list(SETS))
     parser.add_argument("--window-seconds", type=float, default=20.0)
-    parser.add_argument("--windows-per-track", type=int, default=4, help="factory set")
+    parser.add_argument("--windows-per-track", type=int, default=4,
+                        help="factory and songs sets")
     parser.add_argument("--min-performers", type=int, default=3, help="factory set")
     parser.add_argument("--batch", type=int, default=8)
     parser.add_argument("--num-workers", type=int, default=os.cpu_count() or 4)
@@ -298,13 +320,14 @@ def main() -> None:
     if len(checkpoints) < len(args.checkpoints) or "random" in checkpoints:
         raise SystemExit("the checkpoints' folder names must differ, and not be 'random'")
 
-    planners = {"factory": factory_items, "hooktheory": hooktheory_items}
+    planners = {"factory": factory_items, "songs": song_items,
+                "hooktheory": hooktheory_items}
     items = {name: planners[name](args) for name in args.sets}
     items = {name: planned for name, planned in items.items() if planned}
     if not items:
         raise SystemExit("no windows: check --data-root")
     for name, planned in items.items():
-        label = "performer" if name == "factory" else "mode"
+        label = {"factory": "performer", "songs": "song", "hooktheory": "mode"}[name]
         print(f"  {name}: {dict(Counter(i[label] for i in planned))}")
 
     identity = {
@@ -315,10 +338,11 @@ def main() -> None:
     encode = Representations(checkpoints, args.seed, pick_device(args.device))
     for name, planned in items.items():
         root = args.out / name
-        extra = {} if name == "hooktheory" else {
-            "windows_per_track": args.windows_per_track,
-            "min_performers": args.min_performers,
-        }
+        extra = {}
+        if name != "hooktheory":
+            extra["windows_per_track"] = args.windows_per_track
+        if name == "factory":
+            extra["min_performers"] = args.min_performers
         open_cache_dir(root, identity | extra)
         cache_set(root, planned, encode, args)
 

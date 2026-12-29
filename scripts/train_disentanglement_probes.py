@@ -6,6 +6,10 @@ Reads cache_probe_tokens.py's cache. Tasks (experiments.md section 25):
   performer       which cover factory plays (12 at most), split by work. Style
                   should solve it; content should be near chance, because every
                   performer plays the same works.
+  song            which of ten held-out songs is played, split by performer: the
+                  mirror image of performer. Content should solve it. Style
+                  should fall well below the untrained encoder, towards
+                  timbre; chance is too strict, because songs have usual genres.
   mode2           ionian vs aeolian, split by artist. Content should solve it.
   mode4           the same with dorian and mixolydian.
   mode_residual   ionian vs aeolian inside one recording: each code minus its
@@ -19,7 +23,7 @@ mode are dependent. Compare it with the timbre row; mode_residual is the test.
 
 Each representation gets a linear head (multinomial logistic regression, L2
 chosen on validation) and an MLP with one hidden layer. "Blind" requires both to
-fail. Cross-validation over groups (works or artists): each fold is tested once,
+fail. Cross-validation over groups (works, performers or artists): each fold is tested once,
 the next one is the validation fold, the rest train. Windows of one recording
 are scored together by summing their log-probabilities.
 
@@ -51,7 +55,7 @@ sys.path.insert(0, str(SCRIPTS_DIR.parent))
 
 from src.training import pick_device  # noqa: E402
 
-TASKS = ("performer", "mode2", "mode4", "mode_residual")
+TASKS = ("performer", "song", "mode2", "mode4", "mode_residual")
 L2 = (10.0, 1.0, 0.1, 0.01, 0.001)  # strong to weak, each warm-started from the last
 
 
@@ -60,7 +64,7 @@ class Task:
     name: str
     rows: np.ndarray  # rows of the cached set used here
     y: np.ndarray  # class of each row
-    group: np.ndarray  # work or artist: never split between folds
+    group: np.ndarray  # work, performer or artist: never split between folds
     unit: np.ndarray  # recording or segment: scored as one
     classes: list[str]
     centre: np.ndarray | None = None  # recording to centre on, mode_residual only
@@ -116,6 +120,9 @@ def make_task(name: str, rows: list[dict], min_recordings: int, seed: int) -> Ta
         if dropped:
             print(f"performer: left out, under {min_recordings} recordings: {dropped}")
         label, group = "performer", "work"
+    elif name == "song":
+        classes = sorted({r["song"] for r in rows})
+        label, group = "song", "performer"
     else:
         classes = ["ionian", "aeolian"]
         if name == "mode4":
@@ -384,7 +391,8 @@ def main() -> None:
     out = args.out or args.cache / "probes.json"
     report = {"settings": {k: str(v) if isinstance(v, Path) else v
                            for k, v in vars(args).items()}, "tasks": {}}
-    for set_name, names in (("factory", ("performer",)), ("hooktheory", TASKS[1:])):
+    for set_name, names in (("factory", ("performer",)), ("songs", ("song",)),
+                            ("hooktheory", TASKS[2:])):
         wanted = [n for n in names if n in args.tasks]
         if not wanted:
             continue
