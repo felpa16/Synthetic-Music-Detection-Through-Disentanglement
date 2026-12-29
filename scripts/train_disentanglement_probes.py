@@ -278,7 +278,7 @@ class Scorer:
     def __init__(self, task: Task, n_boot: int, seed: int) -> None:
         first = np.unique(task.unit, return_index=True)[1]
         self.y, self.group = task.y[first], task.group[first]
-        self.shape = (self.group.max() + 1, len(task.classes))
+        self.shape = (int(self.group.max()) + 1, len(task.classes))
         n = self.shape[0]
         self.draws = np.random.default_rng(seed).multinomial(n, np.full(n, 1 / n), size=n_boot)
         self.total = self.count(np.ones(len(self.y)))
