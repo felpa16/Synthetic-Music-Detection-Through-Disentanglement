@@ -35,6 +35,10 @@ files hold only the points whose two windows passed the correlation threshold,
 which the cache records as min_corr. With N = 1 and seed 0 these are exactly the
 windows scripts/evaluate_encoder.py scores on the same split.
 
+--style-val caches the held-out same-album pairs of a build_style_manifest.py
+manifest, on the windows train.validate_style() scores. train_content_probe.py
+--style-cache measures with them how much style an embedding keeps.
+
 Examples:
     python scripts/cache_pooled_mert.py --split train --out-dir cache/pooled/train --data-root $DATA
     python scripts/cache_pooled_mert.py --split val50 --out-dir cache/pooled/val50 --data-root $DATA
@@ -44,6 +48,8 @@ Examples:
     # aligned cover windows, for train_content_probe.py
     python scripts/cache_pooled_mert.py --split val50_strict --aligned-anchors 1 \\
         --out-dir cache/pooled/val50-strict70 --data-root $DATA
+    python scripts/cache_pooled_mert.py --split train_w100_strict --style-val \\
+        --out-dir cache/pooled/style-val --data-root $DATA
     # local smoke run
     python scripts/cache_pooled_mert.py --split val --out-dir /tmp/pc --max-tracks 2 \\
         --windows-per-track 1 --window-seconds 5 --device cpu --num-workers 0
@@ -71,16 +77,27 @@ from evaluate_mom import window_starts  # noqa: E402
 from shs100k_meta import DEFAULT_DATA_ROOT  # noqa: E402
 from src.config import MertConfig  # noqa: E402
 from src.data.codec import Chain, chain_name, check_encoders, decode_window_through, parse_chain  # noqa: E402
-from src.data.manifest import manifest_dir, read_pairs, read_tracks  # noqa: E402
+from src.data.manifest import (  # noqa: E402
+    manifest_dir,
+    read_pairs,
+    read_style_pairs,
+    read_tracks,
+)
 from src.data.pooled_cache import shard_done, write_shard  # noqa: E402
-from src.data.windows import AlignedPairDataset, WindowConfig, _clamped_start  # noqa: E402
+from src.data.windows import (  # noqa: E402
+    AlignedPairDataset,
+    StyleEvalDataset,
+    WindowConfig,
+    _clamped_start,
+)
 from src.models.mert import MertExtractor  # noqa: E402
 from src.models.mert_flow import pool_layers  # noqa: E402
 from src.training import pick_device  # noqa: E402
 
 # Settings a cache is extended under only if they match.
 IDENTITY = ("split", "window_seconds", "windows_per_track", "max_tracks", "seed",
-            "model_name", "shard_size", "codec", "aligned_anchors", "min_corr")
+            "model_name", "shard_size", "codec", "aligned_anchors", "min_corr",
+            "style_val")
 
 
 class WindowList(Dataset):
@@ -152,6 +169,22 @@ def plan_aligned(dataset: AlignedPairDataset, anchors: int, seed: int) -> list[d
     return items
 
 
+def plan_style_val(dataset: StyleEvalDataset) -> list[dict]:
+    """Both centred windows of every held-out same-album pair, as StyleEvalDataset cuts them."""
+    items = []
+    for index, pair in enumerate(dataset.pairs):
+        for side, key in (("a", pair.key_a), ("b", pair.key_b)):
+            track = dataset.tracks[key]
+            start = _clamped_start(
+                track.duration / 2.0, track.duration, dataset.config.window_seconds
+            )
+            items.append({
+                "key": key, "audio": track.audio, "start": start, "pair": index,
+                "side": side, "performer": pair.performer,
+            })
+    return items
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -165,6 +198,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--aligned-anchors", type=int, default=0,
                         help="cache both windows of the split's aligned cover pairs at this many "
                              "points per pair, instead of evenly spaced windows of every track")
+    parser.add_argument("--style-val", action="store_true",
+                        help="cache the split's held-out same-album pairs instead")
     parser.add_argument("--codec", default=None,
                         help="codec chain applied to every window before MERT, e.g. mp3:64k "
                              "(src/data/codec.py; default: none)")
@@ -186,7 +221,16 @@ def main() -> None:
 
     tracks = read_tracks(args.data_root, args.split)
     min_corr = None  # what filter_covers.py asked of every aligned point, if it ran
-    if args.aligned_anchors:
+    if args.style_val:
+        if args.aligned_anchors or args.max_tracks:
+            raise SystemExit("--style-val takes no --aligned-anchors and no --max-tracks")
+        dataset = StyleEvalDataset(
+            read_style_pairs(args.data_root, args.split, held_out=True),
+            tracks, args.data_root, window,
+        )
+        items = plan_style_val(dataset)
+        print(f"{len(dataset)} held-out same-album pairs")
+    elif args.aligned_anchors:
         filtered = manifest_dir(args.data_root, args.split) / "filter.json"
         if filtered.exists():
             settings = json.loads(filtered.read_text(encoding="utf-8"))["settings"]
@@ -207,7 +251,10 @@ def main() -> None:
     meta = {
         "split": args.split,
         "window_seconds": args.window_seconds,
-        "windows_per_track": None if args.aligned_anchors else args.windows_per_track,
+        "windows_per_track": (
+            None if args.aligned_anchors or args.style_val else args.windows_per_track
+        ),
+        "style_val": args.style_val or None,  # None also in older caches
         "aligned_anchors": args.aligned_anchors or None,  # None also in older caches
         "min_corr": min_corr,
         "max_tracks": args.max_tracks,

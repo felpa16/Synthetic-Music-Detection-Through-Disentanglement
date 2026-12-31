@@ -36,6 +36,20 @@ how far training moves from *there*, not from chance.
 --encoders takes eval_{split}.json files that evaluate_encoder.py wrote on the same
 split. They are drawn as reference lines and compared query by query.
 
+--style-cache (cache_pooled_mert.py --style-val) adds val/content_performer_map: how
+well the embedding finds another song of the same album. Covers share genre and era,
+so an embedding can find them partly by style; a content embedding should score high
+on the covers and LOW here. Same windows and metric as train.validate_style().
+
+Handicaps of the encoder runs, to add one at a time (experiments.md, section 38):
+
+  --negative-queue N   train.py's contrastive setup: only the A windows are anchors,
+                       their positives and N queued negatives come from a momentum
+                       copy, and no gradient reaches either. With --works-per-batch 3
+                       it is run D's content loss
+  --raw-input          no per-layer standardization, as the encoders receive MERT
+  --embed-dim 256      the width in which the encoders' tokens are compared
+
 Writes {checkpoint-dir}/history.jsonl, summary.json, curves.png, best.pt (highest
 val pair mAP) and last.pt.
 
@@ -47,11 +61,16 @@ Examples:
     python scripts/train_content_probe.py --train-cache $CACHE/train-strict70 \\
         --val-cache $CACHE/val50-strict70 --checkpoint-dir checkpoints/content-probe/l2 \\
         --layers 2
+    # run D's contrastive setup: as many pairs as 1,000 default steps
+    python scripts/train_content_probe.py --train-cache $CACHE/train-strict70 \\
+        --val-cache $CACHE/val50-strict70 --checkpoint-dir checkpoints/content-probe/batch3-queue \\
+        --works-per-batch 3 --negative-queue 2700 --lr 2e-4 --steps 87372 --eval-every 2500
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import math
 import sys
@@ -69,7 +88,7 @@ sys.path.insert(0, str(SCRIPTS_DIR.parent))
 
 from plot_training_curves import INK, INK_2, SERIES, SURFACE, _style  # noqa: E402
 from src.data.pooled_cache import PooledCache  # noqa: E402
-from src.losses import sup_con  # noqa: E402
+from src.losses import ContentQueue, mil_nce, sup_con  # noqa: E402
 from src.metrics import bootstrap_over_works, content_retrieval  # noqa: E402
 from src.models.content_probe import ContentProbe  # noqa: E402
 from src.training import pick_device  # noqa: E402
@@ -89,6 +108,13 @@ def parse_args() -> argparse.Namespace:
                         help="refuse a cache whose pairs were filtered below this")
     parser.add_argument("--encoders", type=Path, nargs="*", default=[],
                         help="eval_{split}.json files to compare with")
+    parser.add_argument("--style-cache", type=Path,
+                        help="cache_pooled_mert.py --style-val: also measure the style left")
+    parser.add_argument("--negative-queue", type=int, default=0,
+                        help="> 0: queue and momentum copy, as in the encoder runs")
+    parser.add_argument("--queue-momentum", type=float, default=0.999)
+    parser.add_argument("--raw-input", action="store_true",
+                        help="do not standardize the MERT layers")
     parser.add_argument("--layers", type=int, default=1, help="1 = linear")
     parser.add_argument("--hidden-dim", type=int, default=2048, help="used from 2 layers on")
     parser.add_argument("--embed-dim", type=int, default=8 * 1024)
@@ -165,6 +191,40 @@ def batch_loss(z: torch.Tensor, temperature: float) -> torch.Tensor:
     return sup_con(z, z, positive=partner, ignore=itself, temperature=temperature)
 
 
+@torch.no_grad()
+def embed(model: ContentProbe, x: torch.Tensor, chunk: int = 1024) -> torch.Tensor:
+    return torch.cat([model(part.float()) for part in x.split(chunk)])
+
+
+@torch.no_grad()
+def standardized(model: ContentProbe, x: torch.Tensor, chunk: int = 1024) -> torch.Tensor:
+    """(B, L, D) layers as the probe receives them: what it is compared with, untrained."""
+    return torch.cat([model.standardize(part.float()).half() for part in x.split(chunk)])
+
+
+class MomentumKeys:
+    """train.py's contrastive loss for the probe: queued negatives, momentum keys."""
+
+    def __init__(self, model: ContentProbe, size: int, momentum: float, embed_dim: int,
+                 device: torch.device) -> None:
+        self.keys = copy.deepcopy(model).requires_grad_(False)
+        self.queue = ContentQueue(size, embed_dim).to(device)
+        self.momentum = momentum
+
+    def loss(self, model: ContentProbe, x_a: torch.Tensor, x_b: torch.Tensor,
+             works: torch.Tensor, temperature: float) -> torch.Tensor:
+        with torch.no_grad():
+            positives = self.keys(x_b)
+        loss = mil_nce(model(x_a), positives[:, None], temperature, works, self.queue.negatives())
+        self.queue.push(positives, works)  # after the loss: a key is never its own negative
+        return loss
+
+    @torch.no_grad()
+    def update(self, model: ContentProbe) -> None:
+        for key, online in zip(self.keys.parameters(), model.parameters()):
+            key.lerp_(online, 1.0 - self.momentum)
+
+
 class EvalSet:
     """A fixed set of cache rows on the device, and fixed batches over them."""
 
@@ -177,10 +237,6 @@ class EvalSet:
         self.batches = [
             torch.from_numpy(np.searchsorted(rows, b.ravel())).to(device) for b in batches
         ]
-
-    @torch.no_grad()
-    def embed(self, model: ContentProbe, chunk: int = 1024) -> torch.Tensor:
-        return torch.cat([model(x.float()) for x in self.x.split(chunk)])
 
     @torch.no_grad()
     def loss(self, z: torch.Tensor, temperature: float) -> float:
@@ -209,15 +265,28 @@ class Retrieval:
         return float(np.mean([np.mean(1.0 / np.arange(1, n + 1)) for n in n_ranks.tolist()]))
 
 
-@torch.no_grad()
-def raw_retrieval(
-    model: ContentProbe, val: EvalSet, retrieval: Retrieval
-) -> tuple[torch.Tensor, list[float]]:
-    """No training at all: the queries of the mean of the standardized layers, and
-    the pair mAP of each layer on its own."""
-    z = torch.cat([model.standardize(x.float()).half() for x in val.x.split(1024)])
-    per_layer = [float(retrieval(z[:, layer]).mean()) for layer in range(z.shape[1])]
-    return retrieval(z.float().mean(dim=1)), per_layer
+class PerformerRetrieval:
+    """mAP of finding a song's album-mate among the mates of all held-out performers."""
+
+    def __init__(self, cache: PooledCache, device: torch.device) -> None:
+        if not cache.meta.get("style_val"):
+            raise SystemExit(f"{cache.root}: not a cache_pooled_mert.py --style-val cache")
+        rows = cache.rows()
+        pairs: dict[int, dict[str, int]] = defaultdict(dict)
+        for i, r in enumerate(rows):
+            pairs[r["pair"]][r["side"]] = i
+        windows = [(p["a"], p["b"]) for p in pairs.values() if len(p) == 2]
+        self.a, self.b = torch.tensor(windows).T
+        self.performers = torch.tensor([rows[a]["performer"] for a, _ in windows])
+        self.x = torch.from_numpy(cache.gather(np.arange(len(cache)))).half().to(device)
+
+    def __call__(self, z: torch.Tensor) -> float:
+        z, n = F.normalize(z.float(), dim=-1).cpu(), len(self.a)
+        distinct = torch.arange(n)  # every window is its own recording
+        result = content_retrieval(
+            z[self.a], z[self.b], self.performers, distinct, distinct + n
+        )
+        return float(result["work_ap"].mean())
 
 
 def read_encoders(
@@ -248,6 +317,7 @@ def plot(
 
     steps = [r["step"] for r in history]
     fig, (left, right) = plt.subplots(1, 2, figsize=(11.5, 4.6), facecolor=SURFACE)
+    style = "val/content_performer_map"
 
     def reference(ax, value: float, label: str, x: float = 0.99, ha: str = "right") -> None:
         ax.axhline(value, color=INK_2, linewidth=1, linestyle=(0, (4, 3)))
@@ -265,13 +335,17 @@ def plot(
     left.legend(frameon=False, fontsize=9, labelcolor=INK, loc="best")
 
     right.plot(steps, [r["val/content_pair_map"] for r in history], color=SERIES[1], linewidth=2,
-               marker="o", markersize=3)
+               marker="o", markersize=3, label="verified cover (high is good)")
+    if style in history[0]:
+        right.plot(steps, [r[style] for r in history], color=SERIES[2], linewidth=2,
+                   marker="o", markersize=3, label="album-mate: style kept (low is good)")
+        right.legend(frameon=False, fontsize=9, labelcolor=INK, loc="best")
     for i, (label, value) in enumerate(references.items()):
         # alternate sides: two references may land close to each other
         x, ha = (0.99, "right") if i % 2 == 0 else (0.4, "center")
         reference(right, value, label, x, ha)
     right.set_ylim(bottom=0)
-    right.set_title("Finding the verified cover, val50 (pair mAP)", color=INK, fontsize=11,
+    right.set_title("Retrieval on held-out music (mAP); lines: covers", color=INK, fontsize=11,
                     loc="left")
 
     fig.suptitle(title, x=0.01, ha="left", color=INK, fontsize=13, fontweight="bold")
@@ -318,9 +392,10 @@ def main() -> None:
     stats_rows = np.sort(rng.choice(
         len(train_cache), min(args.stats_windows, len(train_cache)), replace=False
     ))
-    mean, std = fit_layer_norm(train_cache, stats_rows, device)
-    model.layer_mean.copy_(mean)
-    model.layer_std.copy_(std)
+    if not args.raw_input:
+        mean, std = fit_layer_norm(train_cache, stats_rows, device)
+        model.layer_mean.copy_(mean)
+        model.layer_std.copy_(std)
     print(f"parameters: {sum(p.numel() for p in model.parameters()) / 1e6:.2f}M "
           f"({args.layers} layer(s), output {args.embed_dim})")
 
@@ -331,7 +406,15 @@ def main() -> None:
     train_batches = [train.batch(n_works, eval_rng) for _ in range(args.eval_batches)]
     val_set = EvalSet(val_cache, np.arange(len(val_cache)), val_batches, device)
     train_set = EvalSet(train_cache, np.unique(np.stack(train_batches)), train_batches, device)
-    raw, per_layer = raw_retrieval(model, val_set, retrieval)
+    layers = standardized(model, val_set.x)  # no training at all: each layer, and their mean
+    per_layer = [float(retrieval(layers[:, i]).mean()) for i in range(layers.shape[1])]
+    raw = retrieval(layers.float().mean(dim=1))
+    performer, raw_performer = None, None
+    if args.style_cache is not None:
+        performer = PerformerRetrieval(PooledCache(args.style_cache), device)
+        raw_performer = performer(standardized(model, performer.x).float().mean(dim=1))
+        print(f"style kept, val performer mAP: raw MERT {raw_performer:.4f} "
+              f"({len(performer.a)} same-album pairs)")
     chance = math.log(2 * n_works - 1)
     references = {
         "raw MERT, no training": float(raw.mean()),
@@ -366,16 +449,18 @@ def main() -> None:
 
     def evaluate(step: int, running: float | None) -> None:
         model.eval()
-        z_val = val_set.embed(model)
+        z_val = embed(model, val_set.x)
         ranks = retrieval(z_val)
         rec = {
             "step": step,
-            "train/supcon": train_set.loss(train_set.embed(model), args.temperature),
+            "train/supcon": train_set.loss(embed(model, train_set.x), args.temperature),
             "val/supcon": val_set.loss(z_val, args.temperature),
             "val/content_pair_map": float(ranks.mean()),
             "val/content_pair_recall@1": float((ranks == 1).float().mean()),
             "mix/weights": [round(float(w), 5) for w in model.weights()],
         }
+        if performer is not None:
+            rec["val/content_performer_map"] = performer(embed(model, performer.x))
         if running is not None:
             rec["train_running/supcon"] = running  # training batches: another shape
         model.train()
@@ -386,6 +471,7 @@ def main() -> None:
         print(f"step {step:6d}  supcon train {rec['train/supcon']:.4f} val {rec['val/supcon']:.4f}  "
               f"val pair mAP {rec['val/content_pair_map']:.4f} "
               f"R@1 {rec['val/content_pair_recall@1']:.4f}"
+              + (f"  performer mAP {rec['val/content_performer_map']:.4f}" if performer else "") +
               f"  top layers {', '.join(f'{i}:{w:.3f}' for i, w in top)}", flush=True)
         checkpoint = {
             "kind": "content_probe", "model": model.state_dict(), "step": step,
@@ -396,16 +482,30 @@ def main() -> None:
             best.update(map=rec["val/content_pair_map"], step=step, ranks=ranks, rec=rec)
             torch.save(checkpoint, args.checkpoint_dir / "best.pt")
 
+    momentum = None
+    if args.negative_queue:
+        momentum = MomentumKeys(
+            model, args.negative_queue, args.queue_momentum, args.embed_dim, device
+        )
+        print(f"contrastive setup of train.py: {args.works_per_batch} anchors per step, "
+              f"{args.negative_queue} queued negatives, momentum {args.queue_momentum}")
+
     evaluate(0, None)
     started, running, since = time.time(), 0.0, 0
     for step in range(1, args.steps + 1):
-        rows = train.batch(args.works_per_batch, rng).ravel()
-        x = torch.from_numpy(train_cache.gather(rows)).to(device)
-        loss = batch_loss(model(x), args.temperature)
+        rows = train.batch(args.works_per_batch, rng)
+        x = torch.from_numpy(train_cache.gather(rows.ravel())).to(device)
+        if momentum is None:
+            loss = batch_loss(model(x), args.temperature)
+        else:
+            works = torch.from_numpy(train.work_of[rows[0]]).to(device)
+            loss = momentum.loss(model, *x.chunk(2), works, args.temperature)
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         optimizer.step()
         scheduler.step()
+        if momentum is not None:
+            momentum.update(model)
         running, since = running + float(loss.detach()), since + 1
         if step % args.eval_every == 0 or step == args.steps:
             evaluate(step, running / since)
@@ -423,6 +523,9 @@ def main() -> None:
         "best": best["rec"],
         "pair_map": {k: scored(v) for k, v in {"probe": best["ranks"], **others}.items()},
         "probe_minus": {k: scored(best["ranks"] - v) for k, v in others.items()},
+        "performer_map": {
+            "probe": best["rec"].get("val/content_performer_map"), "raw MERT": raw_performer,
+        },
         "raw_map_per_layer": per_layer,
         "random_map": references["random ranking"],
         "supcon_chance": chance,
@@ -439,6 +542,9 @@ def main() -> None:
         for name, r in summary[key].items():
             low, high = r["ci95"]
             print(f"  {name:24s} {r['value']:{sign}.4f} [{low:{sign}.4f}, {high:{sign}.4f}]")
+    if performer is not None:
+        print(f"\nstyle kept at that step, performer mAP: probe "
+              f"{best['rec']['val/content_performer_map']:.4f}, raw MERT {raw_performer:.4f}")
     try:
         plot(history, chance, references, args.checkpoint_dir.name,
              args.checkpoint_dir / "curves.png")
