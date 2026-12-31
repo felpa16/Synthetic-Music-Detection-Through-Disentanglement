@@ -323,6 +323,7 @@ def validate(
         metrics[f"{prefix}/content_recall@1"] = float(queries["pair_hit"].mean())
         metrics[f"{prefix}/content_work_recall@1"] = float(queries["work_hit"].mean())
         metrics[f"{prefix}/content_work_map"] = float(queries["work_ap"].mean())
+        metrics[f"{prefix}/content_pair_map"] = float(queries["pair_rr"].mean())
         queries["work"] = works
     if return_queries:
         return metrics, queries

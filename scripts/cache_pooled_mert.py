@@ -28,12 +28,22 @@ Track order is shuffled with --seed before sharding, so a partial cache (or
 Resumable: finished shards are skipped, and the run refuses to extend a cache
 built with different settings.
 
+--aligned-anchors N caches cover pairs instead: both 20 s windows around N points
+of each pair's alignment (rows then also carry pair, anchor and side). It is what
+train_content_probe.py reads. Use it on a filter_covers.py manifest: its alignment
+files hold only the points whose two windows passed the correlation threshold,
+which the cache records as min_corr. With N = 1 and seed 0 these are exactly the
+windows scripts/evaluate_encoder.py scores on the same split.
+
 Examples:
     python scripts/cache_pooled_mert.py --split train --out-dir cache/pooled/train --data-root $DATA
     python scripts/cache_pooled_mert.py --split val50 --out-dir cache/pooled/val50 --data-root $DATA
     # human side of the probe's common-codec arm
     python scripts/cache_pooled_mert.py --split train --max-tracks 8000 --codec mp3:64k \
         --out-dir cache/pooled/train-mp3-64k --data-root $DATA
+    # aligned cover windows, for train_content_probe.py
+    python scripts/cache_pooled_mert.py --split val50_strict --aligned-anchors 1 \\
+        --out-dir cache/pooled/val50-strict70 --data-root $DATA
     # local smoke run
     python scripts/cache_pooled_mert.py --split val --out-dir /tmp/pc --max-tracks 2 \\
         --windows-per-track 1 --window-seconds 5 --device cpu --num-workers 0
@@ -61,16 +71,16 @@ from evaluate_mom import window_starts  # noqa: E402
 from shs100k_meta import DEFAULT_DATA_ROOT  # noqa: E402
 from src.config import MertConfig  # noqa: E402
 from src.data.codec import Chain, chain_name, check_encoders, decode_window_through, parse_chain  # noqa: E402
-from src.data.manifest import read_tracks  # noqa: E402
+from src.data.manifest import manifest_dir, read_pairs, read_tracks  # noqa: E402
 from src.data.pooled_cache import shard_done, write_shard  # noqa: E402
-from src.data.windows import WindowConfig  # noqa: E402
+from src.data.windows import AlignedPairDataset, WindowConfig, _clamped_start  # noqa: E402
 from src.models.mert import MertExtractor  # noqa: E402
 from src.models.mert_flow import pool_layers  # noqa: E402
 from src.training import pick_device  # noqa: E402
 
 # Settings a cache is extended under only if they match.
 IDENTITY = ("split", "window_seconds", "windows_per_track", "max_tracks", "seed",
-            "model_name", "shard_size", "codec")
+            "model_name", "shard_size", "codec", "aligned_anchors", "min_corr")
 
 
 class WindowList(Dataset):
@@ -111,6 +121,37 @@ def plan_windows(tracks, window_seconds: float, per_track: int, max_tracks: int,
     ]
 
 
+def plan_aligned(dataset: AlignedPairDataset, anchors: int, seed: int) -> list[dict]:
+    """Both windows of every aligned cover pair, at `anchors` points of its path.
+
+    The first pass repeats train.py's validation draw for draw: build_val_loader's
+    seeded pair order, and one random anchor per pair from a stream seeded with
+    the same number. Later passes continue that stream; a point drawn twice for
+    the same pair is kept once.
+    """
+    order = torch.randperm(
+        len(dataset), generator=torch.Generator().manual_seed(seed)
+    ).tolist()
+    random.seed(seed)
+    items, seen = [], set()
+    for anchor in range(anchors):
+        for index in order:
+            pair = dataset.pairs[index]
+            centers = dataset._anchor(pair)
+            if (index, centers) in seen:
+                continue
+            seen.add((index, centers))
+            for side, key, center in zip("ab", (pair.key_a, pair.key_b), centers):
+                start = _clamped_start(
+                    center, dataset.durations[key], dataset.config.window_seconds
+                )
+                items.append({
+                    "key": key, "audio": dataset.audio_paths[key], "start": start,
+                    "pair": index, "anchor": anchor, "side": side,
+                })
+    return items
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -121,6 +162,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--window-seconds", type=float, default=20.0)
     parser.add_argument("--windows-per-track", type=int, default=4)
     parser.add_argument("--max-tracks", type=int, default=0, help="0 = every track")
+    parser.add_argument("--aligned-anchors", type=int, default=0,
+                        help="cache both windows of the split's aligned cover pairs at this many "
+                             "points per pair, instead of evenly spaced windows of every track")
     parser.add_argument("--codec", default=None,
                         help="codec chain applied to every window before MERT, e.g. mp3:64k "
                              "(src/data/codec.py; default: none)")
@@ -140,15 +184,32 @@ def main() -> None:
     codec = parse_chain(args.codec)
     check_encoders(codec)
 
-    items = plan_windows(
-        read_tracks(args.data_root, args.split), args.window_seconds,
-        args.windows_per_track, args.max_tracks, args.seed,
-    )
+    tracks = read_tracks(args.data_root, args.split)
+    min_corr = None  # what filter_covers.py asked of every aligned point, if it ran
+    if args.aligned_anchors:
+        filtered = manifest_dir(args.data_root, args.split) / "filter.json"
+        if filtered.exists():
+            settings = json.loads(filtered.read_text(encoding="utf-8"))["settings"]
+            min_corr = settings["min_corr_used"]
+        if args.max_tracks:
+            raise SystemExit("--max-tracks has no meaning with --aligned-anchors")
+        pairs = AlignedPairDataset(
+            read_pairs(args.data_root, args.split), tracks, args.data_root, window
+        )
+        items = plan_aligned(pairs, args.aligned_anchors, args.seed)
+        print(f"{len(pairs)} aligned pairs, {len(items) // 2} aligned points, "
+              f"window correlation >= {min_corr if min_corr is not None else '(not filtered)'}")
+    else:
+        items = plan_windows(
+            tracks, args.window_seconds, args.windows_per_track, args.max_tracks, args.seed
+        )
     n_shards = (len(items) + args.shard_size - 1) // args.shard_size
     meta = {
         "split": args.split,
         "window_seconds": args.window_seconds,
-        "windows_per_track": args.windows_per_track,
+        "windows_per_track": None if args.aligned_anchors else args.windows_per_track,
+        "aligned_anchors": args.aligned_anchors or None,  # None also in older caches
+        "min_corr": min_corr,
         "max_tracks": args.max_tracks,
         "seed": args.seed,
         "model_name": mert_config.model_name,
@@ -206,7 +267,7 @@ def main() -> None:
             out = pool_layers(mert, batch["wave"][ok].to(device), mert_config.micro_batch, autocast)
             pooled.append(out.cpu().numpy())
             rows += [
-                {"key": chunk[i]["key"], "start": chunk[i]["start"]}
+                {k: v for k, v in chunk[i].items() if k != "audio"}
                 for i in batch["index"][ok].tolist()
             ]
             n_failed += int((~ok).sum())

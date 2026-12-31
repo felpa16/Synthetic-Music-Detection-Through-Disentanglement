@@ -27,6 +27,11 @@ def content_retrieval(
       pair_hit  the nearest B is its own pair's B (exact aligned window)
       work_hit  the nearest B belongs to the same work (any cover of it)
       work_ap   average precision of ranking the same-work B windows first
+      pair_rr   1 / rank of its own pair's B among the B windows of *other* works.
+                Only the aligned partner counts as a match, and the work's other
+                windows are skipped, because sharing a work does not mean sharing
+                content. On a split filtered by scripts/filter_covers.py every
+                match is then a verified one
 
     B windows cut from the query's own recording are removed from the ranking,
     because finding the same recording again is not cover retrieval. With
@@ -44,10 +49,14 @@ def content_retrieval(
     order = similarity.argsort(dim=1, descending=True)
     ranked = relevant.gather(1, order).float()
     precision = ranked.cumsum(dim=1) / torch.arange(1, q + 1)
+    # >=, so that a collapsed encoder (all similarities equal) ranks last, not first
+    other_works = works[:, None] != works[None, :]
+    ahead = ((similarity >= similarity.diagonal()[:, None]) & other_works).sum(dim=1)
     return {
         "pair_hit": (top == idx).float(),
         "work_hit": relevant[idx, top].float(),
         "work_ap": (precision * ranked).sum(dim=1) / ranked.sum(dim=1).clamp_min(1.0),
+        "pair_rr": 1.0 / (1 + ahead).float(),
     }
 
 

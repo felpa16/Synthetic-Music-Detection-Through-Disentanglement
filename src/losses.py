@@ -1,6 +1,7 @@
 """Training objectives for the representation-learning stage (see CLAUDE.md).
 
 1. mil_nce            — contrastive loss on content tokens (K=1 -> InfoNCE)
+   sup_con            — the same with any number of verified positives per anchor
    ContentQueue       — FIFO of recent content vectors, extra negatives for it
    MomentumContentEncoder — the EMA encoder that makes that queue sound
 2. pool_frames        — temporal pooling of the reconstruction target
@@ -95,6 +96,43 @@ def mil_nce(
     pos_logsumexp = logits.masked_fill(~positive, float("-inf")).logsumexp(dim=1)
     all_logsumexp = logits.logsumexp(dim=1)
     return (all_logsumexp - pos_logsumexp).mean()
+
+
+def sup_con(
+    anchors: torch.Tensor,
+    contrast: torch.Tensor,
+    positive: torch.Tensor,
+    ignore: torch.Tensor,
+    temperature: float,
+) -> torch.Tensor:
+    """Supervised contrastive loss (Khosla et al., 2020, the L_out form).
+
+    anchors: (N, D), contrast: (M, D). For an anchor i with positives P(i),
+
+        L_i = -1/|P(i)| * sum_{p in P(i)} log( exp(s_ip) / sum_a exp(s_ia) )
+
+    with s the cosine similarity over `temperature` and a running over the
+    contrast rows not ignored. Anchors without a positive are left out.
+
+    positive, ignore: (N, M) masks; whatever is in neither is a negative. They
+    are explicit because a shared work id does not make two windows positives:
+    they may be different sections of the song, or versions that changed it. A
+    positive is a pair that passed scripts/filter_covers.py. The other windows
+    of the work belong in `ignore` with the anchor itself, since nobody checked
+    that they differ either (experiments.md, section 37).
+
+    With all similarities equal the loss is ln(candidates not ignored), and it
+    cannot go below ln|P(i)|. With one positive per anchor that floor is 0 and
+    this is exactly mil_nce with K = 1.
+    """
+    anchors = F.normalize(anchors, dim=-1)
+    contrast = F.normalize(contrast.to(anchors.dtype), dim=-1)
+    logits = (anchors @ contrast.T / temperature).masked_fill(ignore, float("-inf"))
+    log_prob = logits - logits.logsumexp(dim=1, keepdim=True)
+    n_positive = positive.sum(dim=1)
+    per_anchor = -log_prob.masked_fill(~positive, 0.0).sum(dim=1)
+    per_anchor = per_anchor / n_positive.clamp_min(1)
+    return per_anchor.sum() / (n_positive > 0).sum().clamp_min(1)
 
 
 class ContentQueue(nn.Module):

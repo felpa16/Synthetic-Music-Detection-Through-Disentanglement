@@ -8,6 +8,9 @@ same losses, same retrieval metrics, on another split:
   <split>/content_recall@1       nearest B window is the query's own pair
   <split>/content_work_recall@1  nearest B window is a cover of the same work
   <split>/content_work_map       mAP of ranking same-work B windows first
+  <split>/content_pair_map       mAP of the aligned partner alone, among windows of
+                                 other works; on a filter_covers.py split
+                                 (val50_strict) every match is a verified one
   <split>/style_work_map         the same from the style tokens (content leakage)
 
 With --style-manifest M, also performer retrieval over the held-out same-album
@@ -59,6 +62,7 @@ RETRIEVAL = {
     "pair_hit": "content_recall@1",
     "work_hit": "content_work_recall@1",
     "work_ap": "content_work_map",
+    "pair_rr": "content_pair_map",
 }
 
 
